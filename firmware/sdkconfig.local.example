@@ -1,0 +1,9 @@
+# Copy to firmware/sdkconfig.local (gitignored) and fill in your local credentials.
+# Build with: idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.local" build
+
+CONFIG_BCA_VAN_ID="t7"
+CONFIG_BCA_WIFI_SSID="YOUR_24GHZ_WIFI_SSID"
+CONFIG_BCA_WIFI_PASSWORD="YOUR_WIFI_PASSWORD"
+CONFIG_BCA_MQTT_URI="mqtts://<your-tailscale-node>.<tailnet>.ts.net:8443"
+CONFIG_BCA_MQTT_USERNAME="van"
+CONFIG_BCA_MQTT_PASSWORD="YOUR_MQTT_VAN_PASSWORD"

@@ -1,0 +1,14 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: better-california-mosquitto
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1883:1883"   # Local TCP (exposed to LTE-M via Tailscale Funnel TLS on :8443)
+      - "0.0.0.0:9001:9001"     # WebSockets (for React Native app over LAN/Tailscale or Funnel :443)
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./config/passwd:/mosquitto/config/passwd:ro
+      - ./config/acl.conf:/mosquitto/config/acl.conf:ro
+      - ./data:/mosquitto/data
+      - ./log:/mosquitto/log

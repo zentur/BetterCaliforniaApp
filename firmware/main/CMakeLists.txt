@@ -1,0 +1,21 @@
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "ble_camper.c"
+        "sim7080g.c"
+        "wifi_mqtt.c"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        bt
+        cali_protocol
+        driver
+        esp_adc
+        esp_event
+        esp_netif
+        esp_wifi
+        json
+        mbedtls
+        mqtt
+        nvs_flash
+)

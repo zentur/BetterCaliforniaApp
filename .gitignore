@@ -1,0 +1,38 @@
+# OS & Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
+
+# ESP-IDF
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/sdkconfig.local
+firmware/managed_components/
+firmware/dependencies.lock
+
+# Secrets / local overrides
+*.env
+.env.*
+infra/mosquitto/data/
+infra/mosquitto/log/
+infra/mosquitto/config/passwd
+infra/mosquitto/config/acl.conf
+
+# Expo / React Native
+app/node_modules/
+app/.expo/
+app/dist/
+app/web-build/
+app/ios/
+app/android/
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.orig.*
+npm-debug.*
+yarn-debug.*
+yarn-error.*

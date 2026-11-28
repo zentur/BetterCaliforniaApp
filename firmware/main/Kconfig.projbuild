@@ -1,0 +1,51 @@
+menu "BetterCalifornia Configuration"
+
+    config BCA_VAN_ID
+        string "Van ID (MQTT topic prefix)"
+        default "t7"
+        help
+            Identifier used in MQTT topics: calicamper/<van_id>/...
+
+    config BCA_WIFI_SSID
+        string "WiFi SSID (Phase 1 development transport)"
+        default ""
+        help
+            Leave empty to run offline USB/modem diagnostics without WiFi.
+
+    config BCA_WIFI_PASSWORD
+        string "WiFi Password"
+        default ""
+
+    config BCA_MQTT_URI
+        string "MQTT Broker URI"
+        default "mqtt://192.168.1.10:1883"
+        help
+            Example local: mqtt://macmini.local:1883
+            Example Tailscale Funnel: mqtts://<node>.<tailnet>.ts.net:8443
+
+    config BCA_MQTT_USERNAME
+        string "MQTT Username"
+        default "van"
+
+    config BCA_MQTT_PASSWORD
+        string "MQTT Password"
+        default ""
+
+    config BCA_LTE_APN
+        string "LTE-M APN (for Phase 3 SIM7080G)"
+        default "iot.1nce.net"
+
+    config BCA_BLE_POLL_INTERVAL_MIN
+        int "Default BLE keep-alive poll interval (minutes)"
+        range 0 120
+        default 15
+        help
+            How often the board briefly connects to the T7 camper unit to read status
+            and prevent BLE inactivity timeouts. 0 disables periodic polling.
+
+    config BCA_STATUS_INTERVAL_SEC
+        int "MQTT status publish interval (seconds)"
+        range 10 3600
+        default 60
+
+endmenu

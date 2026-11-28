@@ -1,0 +1,22 @@
+# Copy this file to config/acl.conf and adjust <van_id> if needed (default: t7)
+
+# LilyGO T-SIM7080G-S3 board in the van
+user van
+topic write calicamper/t7/availability
+topic write calicamper/t7/status
+topic write calicamper/t7/cmd_result
+topic read  calicamper/t7/cmd
+topic read  calicamper/t7/ha/#
+topic write homeassistant/+/bca_t7_+/config
+
+# React Native App
+user app
+topic read  calicamper/t7/availability
+topic read  calicamper/t7/status
+topic read  calicamper/t7/cmd_result
+topic write calicamper/t7/cmd
+
+# Home Assistant on Mac Mini
+user homeassistant
+topic readwrite calicamper/#
+topic readwrite homeassistant/#
