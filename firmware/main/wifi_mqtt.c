@@ -9,39 +9,102 @@
 #include "esp_crt_bundle.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "mqtt_client.h"
 
 static const char *TAG = "wifi_mqtt";
 
-static esp_mqtt_client_handle_t s_mqtt = NULL;
-static bool s_mqtt_connected = false;
+typedef enum {
+    TRANS_NONE = 0,
+    TRANS_WIFI,
+    TRANS_LTE,
+} active_transport_t;
+
+static esp_mqtt_client_handle_t s_wifi_mqtt = NULL;
+static volatile bool s_wifi_ip_up = false;
+static volatile bool s_wifi_mqtt_up = false;
+static volatile bool s_wifi_running = false;
+static volatile bool s_lte_mqtt_up = false;
+static volatile active_transport_t s_active = TRANS_NONE;
+static bool s_ha_discovery_sent = false;
+
 static bca_cmd_cb_t s_cmd_cb = NULL;
+static bca_conn_cb_t s_conn_cb = NULL;
+
+static char s_broker_host[128] = "";
+static int s_broker_port = 1883;
+static bool s_broker_tls = false;
+static char s_client_id[32] = "bca_t7";
 
 static char s_topic_avail[96];
 static char s_topic_status[96];
 static char s_topic_cmd[96];
 static char s_topic_result[96];
 
-/* Home Assistant simple control topics */
+/* Home Assistant direct entity topics */
 static char s_topic_ha_heater_power[96];
 static char s_topic_ha_heater_level[96];
 static char s_topic_ha_heater_runtime[96];
-static char s_topic_ha_cooler_power[96];
 static char s_topic_ha_camping_master[96];
 static char s_topic_ha_poll_min[96];
+static char s_topic_ha_poll_press[96];
+
+static bool parse_mqtt_uri(const char *uri, char *host_out, size_t host_cap, int *port_out, bool *tls_out) {
+    if (!uri || !uri[0]) return false;
+    const char *p = uri;
+    if (strncmp(p, "mqtts://", 8) == 0) {
+        *tls_out = true;
+        *port_out = 8883;
+        p += 8;
+    } else if (strncmp(p, "mqtt://", 7) == 0) {
+        *tls_out = false;
+        *port_out = 1883;
+        p += 7;
+    } else {
+        *tls_out = false;
+        *port_out = 1883;
+    }
+
+    const char *colon = strchr(p, ':');
+    const char *slash = strchr(p, '/');
+    const char *host_end = colon ? colon : (slash ? slash : p + strlen(p));
+    size_t hlen = (size_t)(host_end - p);
+    if (hlen == 0 || hlen >= host_cap) return false;
+    memcpy(host_out, p, hlen);
+    host_out[hlen] = '\0';
+
+    if (colon) {
+        int port = atoi(colon + 1);
+        if (port > 0 && port <= 65535) *port_out = port;
+    }
+    return true;
+}
+
+static esp_err_t raw_publish(const char *topic, const char *payload, int qos, bool retain) {
+    if (s_active == TRANS_WIFI && s_wifi_mqtt && s_wifi_mqtt_up) {
+        int id = esp_mqtt_client_publish(s_wifi_mqtt, topic, payload, 0, qos, retain ? 1 : 0);
+        return id >= 0 ? ESP_OK : ESP_FAIL;
+    }
+    if (s_active == TRANS_LTE && s_lte_mqtt_up) {
+        return sim7080g_mqtt_publish(topic, payload, qos, retain);
+    }
+    return ESP_ERR_INVALID_STATE;
+}
 
 static void pub_disc(const char *component, const char *obj, const char *payload) {
     char topic[128];
     snprintf(topic, sizeof(topic), "homeassistant/%s/bca_%s_%s/config",
              component, CONFIG_BCA_VAN_ID, obj);
-    esp_mqtt_client_publish(s_mqtt, topic, payload, 0, 1, 1);
+    raw_publish(topic, payload, 1, true);
 }
 
-static void publish_ha_discovery(void) {
-    if (!s_mqtt || !s_mqtt_connected) return;
+static void publish_ha_discovery_once(void) {
+    if (s_ha_discovery_sent) return;
 
     const char *van = CONFIG_BCA_VAN_ID;
     char dev[256];
@@ -85,10 +148,21 @@ static void publish_ha_discovery(void) {
              van, s_topic_avail, s_topic_status, s_topic_ha_poll_min, dev_short);
     pub_disc("number", "ble_poll", p);
 
-    /* 5. Clear cooler switch (not fitted on this vehicle) */
-    pub_disc("switch", "cooler", "");
+    /* 5. Button: Poll T7 Now */
+    snprintf(p, sizeof(p),
+             "{\"name\":\"Bus jetzt abfragen\",\"unique_id\":\"bca_%s_ble_poll_btn\",\"avty_t\":\"%s\","
+             "\"cmd_t\":\"%s\",\"ic\":\"mdi:refresh\",%s}",
+             van, s_topic_avail, s_topic_ha_poll_press, dev_short);
+    pub_disc("button", "ble_poll_btn", p);
 
-    /* 6. Camping Mode Switch */
+    /* 6. Clear unfitted vehicle entities (WiFi only to save 1NCE packets) */
+    if (s_active == TRANS_WIFI) {
+        pub_disc("switch", "cooler", "");
+        pub_disc("sensor", "water_fresh", "");
+        pub_disc("sensor", "water_waste", "");
+    }
+
+    /* 7. Camping Mode Switch */
     snprintf(p, sizeof(p),
              "{\"name\":\"Campingmodus\",\"unique_id\":\"bca_%s_camping\",\"avty_t\":\"%s\","
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ 'ON' if value_json.camping.master_on else 'OFF' }}\","
@@ -96,7 +170,7 @@ static void publish_ha_discovery(void) {
              van, s_topic_avail, s_topic_status, s_topic_ha_camping_master, dev_short);
     pub_disc("switch", "camping", p);
 
-    /* 7. Leisure Battery Voltage & SoC */
+    /* 8. Leisure Battery Voltage & SoC */
     snprintf(p, sizeof(p),
              "{\"name\":\"Zweitbatterie Spannung\",\"unique_id\":\"bca_%s_batt2_v\",\"avty_t\":\"%s\","
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.energy.batt2_v }}\","
@@ -111,17 +185,20 @@ static void publish_ha_discovery(void) {
              van, s_topic_avail, s_topic_status, dev_short);
     pub_disc("sensor", "batt2_pct", p);
 
-    /* 8. Clear previously published water sensors (vehicle has no water tanks) */
-    pub_disc("sensor", "water_fresh", "");
-    pub_disc("sensor", "water_waste", "");
-
-    /* 9. BLE Status & Board Diagnostics */
+    /* 9. BLE Status, Transport & Board Diagnostics */
     snprintf(p, sizeof(p),
              "{\"name\":\"BLE Status\",\"unique_id\":\"bca_%s_ble_status\",\"avty_t\":\"%s\","
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.ble.status }}\","
              "\"ic\":\"mdi:bluetooth\",%s}",
              van, s_topic_avail, s_topic_status, dev_short);
     pub_disc("sensor", "ble_status", p);
+
+    snprintf(p, sizeof(p),
+             "{\"name\":\"Funk-Transport\",\"unique_id\":\"bca_%s_transport\",\"avty_t\":\"%s\","
+             "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.transport }}\","
+             "\"ic\":\"mdi:antenna\",%s}",
+             van, s_topic_avail, s_topic_status, dev_short);
+    pub_disc("sensor", "transport", p);
 
     snprintf(p, sizeof(p),
              "{\"name\":\"Tracker Batterie\",\"unique_id\":\"bca_%s_board_batt\",\"avty_t\":\"%s\","
@@ -137,7 +214,8 @@ static void publish_ha_discovery(void) {
              van, s_topic_avail, s_topic_status, dev_short);
     pub_disc("sensor", "csq", p);
 
-    ESP_LOGI(TAG, "Published Home Assistant MQTT Discovery configs");
+    s_ha_discovery_sent = true;
+    ESP_LOGI(TAG, "Published Home Assistant MQTT Discovery configs (once per boot)");
 }
 
 static bool topic_eq(const char *t, int tlen, const char *expected) {
@@ -152,7 +230,6 @@ static void handle_mqtt_message(const char *topic, int topic_len, const char *da
     memcpy(val, data, copy);
     val[copy] = '\0';
 
-    /* Home Assistant direct entity topics */
     if (topic_eq(topic, topic_len, s_topic_ha_heater_power)) {
         s_cmd_cb("airheater", "power", strcasecmp(val, "ON") == 0 ? "on" : "off", 0, false, "ha");
         return;
@@ -167,10 +244,6 @@ static void handle_mqtt_message(const char *topic, int topic_len, const char *da
         s_cmd_cb("airheater", "runtime", val, n, true, "ha");
         return;
     }
-    if (topic_eq(topic, topic_len, s_topic_ha_cooler_power)) {
-        s_cmd_cb("cooler", "power", strcasecmp(val, "ON") == 0 ? "on" : "off", 0, false, "ha");
-        return;
-    }
     if (topic_eq(topic, topic_len, s_topic_ha_camping_master)) {
         s_cmd_cb("campingmode", "master", strcasecmp(val, "ON") == 0 ? "on" : "off", 0, false, "ha");
         return;
@@ -178,6 +251,10 @@ static void handle_mqtt_message(const char *topic, int topic_len, const char *da
     if (topic_eq(topic, topic_len, s_topic_ha_poll_min)) {
         int n = atoi(val);
         s_cmd_cb("ble", "set_poll_min", val, n, true, "ha");
+        return;
+    }
+    if (topic_eq(topic, topic_len, s_topic_ha_poll_press)) {
+        s_cmd_cb("ble", "poll", "now", 0, false, "ha");
         return;
     }
 
@@ -223,48 +300,58 @@ static void handle_mqtt_message(const char *topic, int topic_len, const char *da
     cJSON_Delete(root);
 }
 
-static void mqtt_event_handler(void *arg, esp_event_base_t base, int32_t event_id, void *event_data) {
-    (void)arg;
-    (void)base;
+/* ---- WiFi MQTT path ------------------------------------------------------ */
+
+static void wifi_mqtt_event_handler(void *arg, esp_event_base_t base, int32_t event_id, void *event_data) {
+    (void)arg; (void)base;
     esp_mqtt_event_handle_t ev = (esp_mqtt_event_handle_t)event_data;
 
     switch ((esp_mqtt_event_id_t)event_id) {
         case MQTT_EVENT_CONNECTED:
-            s_mqtt_connected = true;
-            ESP_LOGI(TAG, "MQTT connected to %s", CONFIG_BCA_MQTT_URI);
-            esp_mqtt_client_publish(s_mqtt, s_topic_avail, "online", 0, 1, 1);
-            esp_mqtt_client_subscribe(s_mqtt, s_topic_cmd, 1);
-            esp_mqtt_client_subscribe(s_mqtt, s_topic_ha_heater_power, 1);
-            esp_mqtt_client_subscribe(s_mqtt, s_topic_ha_heater_level, 1);
-            esp_mqtt_client_subscribe(s_mqtt, s_topic_ha_heater_runtime, 1);
-            esp_mqtt_client_subscribe(s_mqtt, s_topic_ha_cooler_power, 1);
-            esp_mqtt_client_subscribe(s_mqtt, s_topic_ha_camping_master, 1);
-            esp_mqtt_client_subscribe(s_mqtt, s_topic_ha_poll_min, 1);
-            publish_ha_discovery();
+            if (s_lte_mqtt_up) {
+                sim7080g_mqtt_disconnect();
+                s_lte_mqtt_up = false;
+            }
+            s_wifi_mqtt_up = true;
+            s_active = TRANS_WIFI;
+            ESP_LOGI(TAG, "WiFi MQTT connected to %s", CONFIG_BCA_MQTT_URI);
+            esp_mqtt_client_publish(s_wifi_mqtt, s_topic_avail, "online", 0, 1, 1);
+            esp_mqtt_client_subscribe(s_wifi_mqtt, s_topic_cmd, 1);
+            esp_mqtt_client_subscribe(s_wifi_mqtt, s_topic_ha_heater_power, 1);
+            esp_mqtt_client_subscribe(s_wifi_mqtt, s_topic_ha_heater_level, 1);
+            esp_mqtt_client_subscribe(s_wifi_mqtt, s_topic_ha_heater_runtime, 1);
+            esp_mqtt_client_subscribe(s_wifi_mqtt, s_topic_ha_camping_master, 1);
+            esp_mqtt_client_subscribe(s_wifi_mqtt, s_topic_ha_poll_min, 1);
+            esp_mqtt_client_subscribe(s_wifi_mqtt, s_topic_ha_poll_press, 1);
+            publish_ha_discovery_once();
+            if (s_conn_cb) s_conn_cb();
             break;
         case MQTT_EVENT_DISCONNECTED:
-            s_mqtt_connected = false;
-            ESP_LOGW(TAG, "MQTT disconnected");
+            s_wifi_mqtt_up = false;
+            if (s_active == TRANS_WIFI) s_active = TRANS_NONE;
+            ESP_LOGW(TAG, "WiFi MQTT disconnected");
             break;
         case MQTT_EVENT_DATA:
             handle_mqtt_message(ev->topic, ev->topic_len, ev->data, ev->data_len);
             break;
         case MQTT_EVENT_ERROR:
-            ESP_LOGE(TAG, "MQTT error (type=%d)", ev->error_handle ? ev->error_handle->error_type : -1);
+            ESP_LOGE(TAG, "WiFi MQTT error (type=%d)", ev->error_handle ? ev->error_handle->error_type : -1);
             break;
         default:
             break;
     }
 }
 
-static void start_mqtt_client(void) {
-    if (s_mqtt || strlen(CONFIG_BCA_MQTT_URI) == 0) return;
+static void start_wifi_mqtt_client(void) {
+    if (s_wifi_mqtt || strlen(CONFIG_BCA_MQTT_URI) == 0) return;
 
     esp_mqtt_client_config_t cfg = {
         .broker.address.uri = CONFIG_BCA_MQTT_URI,
         .broker.verification.crt_bundle_attach = esp_crt_bundle_attach,
+        .credentials.client_id = s_client_id,
         .credentials.username = strlen(CONFIG_BCA_MQTT_USERNAME) > 0 ? CONFIG_BCA_MQTT_USERNAME : NULL,
         .credentials.authentication.password = strlen(CONFIG_BCA_MQTT_PASSWORD) > 0 ? CONFIG_BCA_MQTT_PASSWORD : NULL,
+        .session.keepalive = 90,
         .session.last_will = {
             .topic = s_topic_avail,
             .msg = "offline",
@@ -274,31 +361,131 @@ static void start_mqtt_client(void) {
         },
     };
 
-    s_mqtt = esp_mqtt_client_init(&cfg);
-    if (!s_mqtt) {
-        ESP_LOGE(TAG, "Failed to init MQTT client");
-        return;
-    }
-    esp_mqtt_client_register_event(s_mqtt, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
-    esp_mqtt_client_start(s_mqtt);
+    s_wifi_mqtt = esp_mqtt_client_init(&cfg);
+    if (!s_wifi_mqtt) return;
+    esp_mqtt_client_register_event(s_wifi_mqtt, ESP_EVENT_ANY_ID, wifi_mqtt_event_handler, NULL);
+    esp_mqtt_client_start(s_wifi_mqtt);
 }
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
     (void)arg;
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        s_wifi_running = true;
         esp_wifi_connect();
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_STOP) {
+        s_wifi_running = false;
+        s_wifi_ip_up = false;
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        ESP_LOGW(TAG, "WiFi disconnected, retrying...");
-        esp_wifi_connect();
+        s_wifi_ip_up = false;
+        if (s_wifi_running) {
+            esp_wifi_connect();
+        }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+        s_wifi_ip_up = true;
         ESP_LOGI(TAG, "WiFi IP: " IPSTR, IP2STR(&event->ip_info.ip));
-        start_mqtt_client();
+        start_wifi_mqtt_client();
     }
 }
 
-esp_err_t wifi_mqtt_start(bca_cmd_cb_t on_cmd) {
+/* ---- LTE-M Native SIM7080G MQTTS path ------------------------------------ */
+
+static void on_lte_mqtt_msg(const char *topic, const char *payload) {
+    handle_mqtt_message(topic, (int)strlen(topic), payload, (int)strlen(payload));
+}
+
+static void on_lte_mqtt_disc(void) {
+    s_lte_mqtt_up = false;
+    if (s_active == TRANS_LTE) s_active = TRANS_NONE;
+}
+
+static esp_err_t bring_up_lte_mqtt(void) {
+    if (!s_broker_host[0]) return ESP_ERR_INVALID_STATE;
+
+    if (sim7080g_lte_attach(CONFIG_BCA_LTE_APN, 45000) != ESP_OK) {
+        return ESP_FAIL;
+    }
+
+    esp_err_t err = sim7080g_mqtt_connect(
+        s_broker_host, s_broker_port, s_broker_tls,
+        s_client_id, CONFIG_BCA_MQTT_USERNAME, CONFIG_BCA_MQTT_PASSWORD,
+        CONFIG_BCA_LTE_KEEPALIVE_SEC, s_topic_avail, "offline",
+        on_lte_mqtt_msg, on_lte_mqtt_disc);
+    if (err != ESP_OK) return err;
+
+    s_lte_mqtt_up = true;
+    s_active = TRANS_LTE;
+
+    sim7080g_mqtt_publish(s_topic_avail, "online", 1, true);
+    sim7080g_mqtt_subscribe(s_topic_cmd, 1);
+    sim7080g_mqtt_subscribe(s_topic_ha_heater_power, 1);
+    sim7080g_mqtt_subscribe(s_topic_ha_heater_level, 1);
+    sim7080g_mqtt_subscribe(s_topic_ha_heater_runtime, 1);
+    sim7080g_mqtt_subscribe(s_topic_ha_camping_master, 1);
+    sim7080g_mqtt_subscribe(s_topic_ha_poll_min, 1);
+    sim7080g_mqtt_subscribe(s_topic_ha_poll_press, 1);
+
+    publish_ha_discovery_once();
+    if (s_conn_cb) s_conn_cb();
+    return ESP_OK;
+}
+
+static void transport_supervisor_task(void *arg) {
+    (void)arg;
+    const bool has_wifi_cfg = strlen(CONFIG_BCA_WIFI_SSID) > 0;
+    int lte_backoff_s = 30;
+
+    if (has_wifi_cfg) {
+        ESP_LOGI(TAG, "Waiting up to %d s for WiFi '%s' before LTE-M fallback...",
+                 CONFIG_BCA_WIFI_FALLBACK_SEC, CONFIG_BCA_WIFI_SSID);
+        for (int i = 0; i < CONFIG_BCA_WIFI_FALLBACK_SEC; i++) {
+            if (s_wifi_mqtt_up) break;
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+
+    while (1) {
+        /* If WiFi is connected & MQTT is up, stay on WiFi (0 bytes 1NCE!) */
+        if (s_wifi_mqtt_up) {
+            lte_backoff_s = 30;
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            continue;
+        }
+
+        /* If WiFi was trying but failed, pause WiFi radio to save power & BLE coexistence */
+        if (has_wifi_cfg && s_wifi_running && !s_wifi_ip_up) {
+            ESP_LOGW(TAG, "WiFi unavailable — pausing WiFi STA and switching to 1NCE LTE-M");
+            s_wifi_running = false;
+            esp_wifi_stop();
+        }
+
+#if CONFIG_BCA_LTE_ENABLE
+        if (!s_lte_mqtt_up || !sim7080g_mqtt_is_connected()) {
+            s_lte_mqtt_up = false;
+            if (s_active == TRANS_LTE) s_active = TRANS_NONE;
+
+            if (bring_up_lte_mqtt() == ESP_OK) {
+                lte_backoff_s = 30;
+            } else {
+                ESP_LOGW(TAG, "LTE-M MQTTS connect failed; retrying in %d s (1NCE data-safe backoff)",
+                         lte_backoff_s);
+                vTaskDelay(pdMS_TO_TICKS(lte_backoff_s * 1000));
+                if (lte_backoff_s < 300) lte_backoff_s *= 2;
+                continue;
+            }
+        }
+#endif
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+}
+
+esp_err_t wifi_mqtt_start(bca_cmd_cb_t on_cmd, bca_conn_cb_t on_connected) {
     s_cmd_cb = on_cmd;
+    s_conn_cb = on_connected;
+
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    snprintf(s_client_id, sizeof(s_client_id), "bca_%02X%02X%02X", mac[3], mac[4], mac[5]);
 
     const char *van = CONFIG_BCA_VAN_ID;
     snprintf(s_topic_avail, sizeof(s_topic_avail), "calicamper/%s/availability", van);
@@ -309,123 +496,100 @@ esp_err_t wifi_mqtt_start(bca_cmd_cb_t on_cmd) {
     snprintf(s_topic_ha_heater_power, sizeof(s_topic_ha_heater_power), "calicamper/%s/ha/airheater/power/set", van);
     snprintf(s_topic_ha_heater_level, sizeof(s_topic_ha_heater_level), "calicamper/%s/ha/airheater/level/set", van);
     snprintf(s_topic_ha_heater_runtime, sizeof(s_topic_ha_heater_runtime), "calicamper/%s/ha/airheater/runtime/set", van);
-    snprintf(s_topic_ha_cooler_power, sizeof(s_topic_ha_cooler_power), "calicamper/%s/ha/cooler/power/set", van);
     snprintf(s_topic_ha_camping_master, sizeof(s_topic_ha_camping_master), "calicamper/%s/ha/camping/master/set", van);
     snprintf(s_topic_ha_poll_min, sizeof(s_topic_ha_poll_min), "calicamper/%s/ha/ble/poll_min/set", van);
+    snprintf(s_topic_ha_poll_press, sizeof(s_topic_ha_poll_press), "calicamper/%s/ha/ble/poll/press", van);
 
-    if (strlen(CONFIG_BCA_WIFI_SSID) == 0) {
-        ESP_LOGI(TAG, "CONFIG_BCA_WIFI_SSID empty — running in offline USB diagnostics mode");
-        return ESP_OK;
+    parse_mqtt_uri(CONFIG_BCA_MQTT_URI, s_broker_host, sizeof(s_broker_host), &s_broker_port, &s_broker_tls);
+
+    if (strlen(CONFIG_BCA_WIFI_SSID) > 0) {
+        ESP_ERROR_CHECK(esp_netif_init());
+        ESP_ERROR_CHECK(esp_event_loop_create_default());
+        esp_netif_create_default_wifi_sta();
+
+        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+        ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+        ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
+        ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
+
+        wifi_config_t wifi_cfg = {0};
+        snprintf((char *)wifi_cfg.sta.ssid, sizeof(wifi_cfg.sta.ssid), "%s", CONFIG_BCA_WIFI_SSID);
+        snprintf((char *)wifi_cfg.sta.password, sizeof(wifi_cfg.sta.password), "%s", CONFIG_BCA_WIFI_PASSWORD);
+        wifi_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
+        ESP_ERROR_CHECK(esp_wifi_start());
     }
 
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
-
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
-
-    wifi_config_t wifi_cfg = {0};
-    snprintf((char *)wifi_cfg.sta.ssid, sizeof(wifi_cfg.sta.ssid), "%s", CONFIG_BCA_WIFI_SSID);
-    snprintf((char *)wifi_cfg.sta.password, sizeof(wifi_cfg.sta.password), "%s", CONFIG_BCA_WIFI_PASSWORD);
-    wifi_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
-    ESP_ERROR_CHECK(esp_wifi_start());
-
-    ESP_LOGI(TAG, "Connecting to WiFi SSID '%s'...", CONFIG_BCA_WIFI_SSID);
+    xTaskCreate(transport_supervisor_task, "net_sup", 5120, NULL, 4, NULL);
     return ESP_OK;
 }
 
 bool wifi_mqtt_is_connected(void) {
-    return s_mqtt_connected;
+    return (s_active == TRANS_WIFI && s_wifi_mqtt_up) ||
+           (s_active == TRANS_LTE && s_lte_mqtt_up);
+}
+
+bool wifi_mqtt_is_lte(void) {
+    return s_active == TRANS_LTE && s_lte_mqtt_up;
+}
+
+const char *wifi_mqtt_transport_name(void) {
+    if (s_active == TRANS_WIFI && s_wifi_mqtt_up) return "wifi";
+    if (s_active == TRANS_LTE && s_lte_mqtt_up) return "lte-m";
+    return "offline";
 }
 
 esp_err_t wifi_mqtt_publish_status(const bca_board_extra_t *extra,
                                    const sim7080g_info_t *modem,
                                    const ble_camper_snapshot_t *ble) {
-    if (!s_mqtt || !s_mqtt_connected || !extra || !modem || !ble) {
+    if (!wifi_mqtt_is_connected() || !extra || !modem || !ble) {
         return ESP_ERR_INVALID_STATE;
     }
 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddNumberToObject(root, "uptime_s", (double)(esp_timer_get_time() / 1000000LL));
-    cJSON_AddStringToObject(root, "transport", "wifi");
+    cJSON_AddStringToObject(root, "transport", wifi_mqtt_transport_name());
 
     cJSON *board = cJSON_AddObjectToObject(root, "board");
-    cJSON_AddStringToObject(board, "model", BOARD_MODEL_NAME);
     cJSON_AddNumberToObject(board, "batt_mv", extra->adc_batt_mv > 0 ? extra->adc_batt_mv : modem->batt_mv);
     if (modem->batt_pct >= 0) cJSON_AddNumberToObject(board, "batt_pct", modem->batt_pct);
     else cJSON_AddNullToObject(board, "batt_pct");
     cJSON_AddBoolToObject(board, "modem_ready", modem->responsive);
     cJSON_AddStringToObject(board, "modem_model", modem->model);
     cJSON_AddBoolToObject(board, "sim_ready", modem->sim_ready);
-    cJSON_AddStringToObject(board, "sim_state", modem->sim_state);
     cJSON_AddNumberToObject(board, "rssi_csq", modem->rssi_csq);
-    cJSON_AddBoolToObject(board, "gnss_on", modem->gnss_on);
 
     cJSON *j_ble = cJSON_AddObjectToObject(root, "ble");
     cJSON_AddBoolToObject(j_ble, "paired", ble->paired);
-    cJSON_AddStringToObject(j_ble, "peer_addr", ble->peer_addr);
     cJSON_AddBoolToObject(j_ble, "connected", ble->connected);
-    cJSON_AddBoolToObject(j_ble, "pairing_active", ble->pairing_active);
     cJSON_AddBoolToObject(j_ble, "awaiting_passkey", ble->awaiting_passkey);
     cJSON_AddStringToObject(j_ble, "status", ble->ble_status);
-    cJSON_AddNumberToObject(j_ble, "rssi", ble->rssi);
     cJSON_AddNumberToObject(j_ble, "poll_interval_min", ble->poll_interval_min);
     if (ble->last_poll_age_s >= 0) cJSON_AddNumberToObject(j_ble, "last_poll_age_s", (double)ble->last_poll_age_s);
     else cJSON_AddNullToObject(j_ble, "last_poll_age_s");
 
     cJSON *heater = cJSON_AddObjectToObject(root, "airheater");
-    cJSON_AddBoolToObject(heater, "installed", ble->heater_installed);
     cJSON_AddBoolToObject(heater, "running", ble->heater_running);
-    cJSON_AddBoolToObject(heater, "normal", ble->heater_normal);
-    cJSON_AddBoolToObject(heater, "permanent", ble->heater_permanent);
     cJSON_AddNumberToObject(heater, "level", ble->heater_level);
     cJSON_AddNumberToObject(heater, "running_time_min", ble->heater_runtime_min);
     cJSON_AddNumberToObject(heater, "remaining_min", ble->heater_remaining_min);
-    cJSON_AddBoolToObject(heater, "timer_armed", ble->heater_timer_armed);
     cJSON_AddNumberToObject(heater, "error_code", ble->heater_error_code);
-    cJSON_AddStringToObject(heater, "error", ble->heater_error);
 
     cJSON *energy = cJSON_AddObjectToObject(root, "energy");
     if (ble->has_energy) {
         cJSON_AddNumberToObject(energy, "batt2_v", (double)((int)(ble->batt2_v * 10.0f + 0.5f)) / 10.0);
-        cJSON_AddNumberToObject(energy, "batt2_current_a", (double)((int)(ble->batt2_current_a * 10.0f)) / 10.0);
         if (ble->soc2_pct >= 0) cJSON_AddNumberToObject(energy, "soc2_pct", ble->soc2_pct);
         else cJSON_AddNullToObject(energy, "soc2_pct");
-        cJSON_AddNumberToObject(energy, "solar_power_w", ble->solar_power_w);
-        cJSON_AddNumberToObject(energy, "shore_power_w", ble->shore_power_w);
         cJSON_AddStringToObject(energy, "shore_state", ble->shore_state);
     } else {
         cJSON_AddNullToObject(energy, "batt2_v");
         cJSON_AddNullToObject(energy, "soc2_pct");
     }
 
-    cJSON *water = cJSON_AddObjectToObject(root, "water");
-    if (ble->has_water && ble->fresh_pct >= 0) {
-        cJSON_AddNumberToObject(water, "fresh_pct", ble->fresh_pct);
-        cJSON_AddNumberToObject(water, "fresh_l", ble->fresh_l);
-        cJSON_AddBoolToObject(water, "fresh_latched", ble->fresh_latched);
-    } else {
-        cJSON_AddNullToObject(water, "fresh_pct");
-        cJSON_AddNullToObject(water, "fresh_l");
-    }
-    if (ble->has_water && ble->waste_pct >= 0) cJSON_AddNumberToObject(water, "waste_pct", ble->waste_pct);
-    else cJSON_AddNullToObject(water, "waste_pct");
-
-    cJSON *cooler = cJSON_AddObjectToObject(root, "cooler");
-    cJSON_AddBoolToObject(cooler, "installed", ble->cooler_installed);
-    cJSON_AddBoolToObject(cooler, "on", ble->cooler_on);
-    cJSON_AddNumberToObject(cooler, "level", ble->cooler_level);
-
     cJSON *camping = cJSON_AddObjectToObject(root, "camping");
     cJSON_AddBoolToObject(camping, "master_on", ble->camping_master_on);
-    cJSON_AddBoolToObject(camping, "usb_powered", ble->camping_usb_powered);
 
     cJSON *vehicle = cJSON_AddObjectToObject(root, "vehicle");
     if (ble->has_vehicle) cJSON_AddBoolToObject(vehicle, "ignition_on", ble->ignition_on);
@@ -435,26 +599,25 @@ esp_err_t wifi_mqtt_publish_status(const bca_board_extra_t *extra,
     cJSON_Delete(root);
     if (!json) return ESP_ERR_NO_MEM;
 
-    int msg_id = esp_mqtt_client_publish(s_mqtt, s_topic_status, json, 0, 1, 1);
+    esp_err_t err = raw_publish(s_topic_status, json, 1, true);
     free(json);
-    return msg_id >= 0 ? ESP_OK : ESP_FAIL;
+    return err;
 }
 
 esp_err_t wifi_mqtt_publish_cmd_result(const char *req_id, bool ok, bool applied, const char *reason) {
-    if (!s_mqtt || !s_mqtt_connected) return ESP_ERR_INVALID_STATE;
+    if (!wifi_mqtt_is_connected()) return ESP_ERR_INVALID_STATE;
 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "id", req_id ? req_id : "");
     cJSON_AddBoolToObject(root, "ok", ok);
     cJSON_AddBoolToObject(root, "applied", applied);
     cJSON_AddStringToObject(root, "reason", reason ? reason : "");
-    cJSON_AddNumberToObject(root, "uptime_s", (double)(esp_timer_get_time() / 1000000LL));
 
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!json) return ESP_ERR_NO_MEM;
 
-    int msg_id = esp_mqtt_client_publish(s_mqtt, s_topic_result, json, 0, 1, 0);
+    esp_err_t err = raw_publish(s_topic_result, json, 1, false);
     free(json);
-    return msg_id >= 0 ? ESP_OK : ESP_FAIL;
+    return err;
 }

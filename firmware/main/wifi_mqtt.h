@@ -11,9 +11,13 @@ typedef struct {
 
 typedef void (*bca_cmd_cb_t)(const char *fn, const char *cmd, const char *val_str,
                              int val_int, bool has_int, const char *req_id);
+typedef void (*bca_conn_cb_t)(void);
 
-esp_err_t wifi_mqtt_start(bca_cmd_cb_t on_cmd);
+esp_err_t wifi_mqtt_start(bca_cmd_cb_t on_cmd, bca_conn_cb_t on_connected);
 bool wifi_mqtt_is_connected(void);
+bool wifi_mqtt_is_lte(void);
+const char *wifi_mqtt_transport_name(void);
+
 esp_err_t wifi_mqtt_publish_status(const bca_board_extra_t *extra,
                                    const sim7080g_info_t *modem,
                                    const ble_camper_snapshot_t *ble);

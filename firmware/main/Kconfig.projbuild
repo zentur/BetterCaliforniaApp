@@ -32,8 +32,22 @@ menu "BetterCalifornia Configuration"
         default ""
 
     config BCA_LTE_APN
-        string "LTE-M APN (for Phase 3 SIM7080G)"
+        string "LTE-M APN (1NCE default: iot.1nce.net)"
         default "iot.1nce.net"
+
+    config BCA_LTE_ENABLE
+        bool "Enable SIM7080G LTE-M fallback when WiFi is unavailable"
+        default y
+
+    config BCA_WIFI_FALLBACK_SEC
+        int "Seconds to wait for WiFi before failing over to LTE-M"
+        range 5 120
+        default 20
+
+    config BCA_LTE_KEEPALIVE_SEC
+        int "MQTT keepalive interval on LTE-M (seconds, higher saves 1NCE data)"
+        range 60 600
+        default 180
 
     config BCA_BLE_POLL_INTERVAL_MIN
         int "Default BLE keep-alive poll interval (minutes)"
@@ -44,7 +58,7 @@ menu "BetterCalifornia Configuration"
             and prevent BLE inactivity timeouts. 0 disables periodic polling.
 
     config BCA_STATUS_INTERVAL_SEC
-        int "MQTT status publish interval (seconds)"
+        int "MQTT status publish interval on WiFi (seconds; LTE-M publishes on change/poll only)"
         range 10 3600
         default 60
 

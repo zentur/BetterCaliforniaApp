@@ -34,6 +34,11 @@ static QueueHandle_t s_cmd_q = NULL;
 
 static bca_board_extra_t s_extra = { .adc_batt_mv = -1 };
 static sim7080g_info_t s_modem_info = {0};
+static int64_t s_last_pub_s = -9999;
+
+/* Rate-limit status publishes on LTE-M to protect 1NCE 500 MB data budget */
+#define LTE_MIN_PUBLISH_GAP_S    5
+#define LTE_HEARTBEAT_INTERVAL_S 1800  /* 30 min max heartbeat if no BLE change */
 
 static void init_battery_adc(void) {
     adc_oneshot_unit_init_cfg_t unit_cfg = { .unit_id = ADC_UNIT_1 };
@@ -67,17 +72,35 @@ static int read_battery_adc_mv(void) {
     return mv * 2;
 }
 
-static void publish_now(void) {
+static void publish_now(bool force) {
+    if (!wifi_mqtt_is_connected()) return;
+    int64_t now_s = esp_timer_get_time() / 1000000LL;
+    if (!force && wifi_mqtt_is_lte() && (now_s - s_last_pub_s) < LTE_MIN_PUBLISH_GAP_S) {
+        return;
+    }
+
     ble_camper_snapshot_t ble;
     ble_camper_get_snapshot(&ble);
     s_extra.adc_batt_mv = read_battery_adc_mv();
-    if (wifi_mqtt_is_connected()) {
-        wifi_mqtt_publish_status(&s_extra, &s_modem_info, &ble);
+    if (wifi_mqtt_publish_status(&s_extra, &s_modem_info, &ble) == ESP_OK) {
+        s_last_pub_s = now_s;
     }
 }
 
 static void on_ble_state_update(void) {
-    publish_now();
+    /* On LTE-M, skip transient "connecting" noise to save 1NCE bytes; publish real results */
+    ble_camper_snapshot_t ble;
+    ble_camper_get_snapshot(&ble);
+    if (wifi_mqtt_is_lte() && strcmp(ble.ble_status, "connecting") == 0) {
+        return;
+    }
+    publish_now(false);
+}
+
+static void on_mqtt_connected(void) {
+    s_extra.adc_batt_mv = read_battery_adc_mv();
+    sim7080g_query_info(&s_modem_info);
+    publish_now(true);
 }
 
 static void print_diagnostics(void) {
@@ -92,9 +115,12 @@ static void print_diagnostics(void) {
     ESP_LOGI(TAG, "  SIM7080G    : %s (model='%s', imei='%s')",
              s_modem_info.responsive ? "ONLINE" : "OFFLINE",
              s_modem_info.model, s_modem_info.imei);
-    ESP_LOGI(TAG, "  SIM / CSQ   : %s (ready=%d) / csq=%d",
-             s_modem_info.sim_state, s_modem_info.sim_ready, s_modem_info.rssi_csq);
-    ESP_LOGI(TAG, "  MQTT        : %s", wifi_mqtt_is_connected() ? "connected" : "disconnected");
+    ESP_LOGI(TAG, "  SIM / CSQ   : %s (ready=%d) / csq=%d / ip=%s",
+             s_modem_info.sim_state, s_modem_info.sim_ready, s_modem_info.rssi_csq,
+             s_modem_info.ip_addr[0] ? s_modem_info.ip_addr : "none");
+    ESP_LOGI(TAG, "  MQTT        : %s (transport=%s)",
+             wifi_mqtt_is_connected() ? "connected" : "disconnected",
+             wifi_mqtt_transport_name());
     ESP_LOGI(TAG, "  BLE T7      : status=%s paired=%d (%s) conn=%d poll=%d min age=%lld s",
              ble.ble_status, ble.paired, ble.peer_addr, ble.connected,
              ble.poll_interval_min, ble.last_poll_age_s);
@@ -104,20 +130,13 @@ static void print_diagnostics(void) {
                  ble.heater_remaining_min, ble.heater_error_code, ble.heater_error);
     }
     if (ble.has_energy) {
-        ESP_LOGI(TAG, "  Energy      : batt2=%.1fV (%.1fA) soc2=%d%% solar=%dW shore=%s",
-                 ble.batt2_v, ble.batt2_current_a, ble.soc2_pct,
-                 ble.solar_power_w, ble.shore_state);
-    }
-    if (ble.has_water) {
-        ESP_LOGI(TAG, "  Water       : fresh=%d%% (%dL%s) waste=%d%%",
-                 ble.fresh_pct, ble.fresh_l, ble.fresh_latched ? " latched" : "", ble.waste_pct);
+        ESP_LOGI(TAG, "  Energy      : batt2=%.1fV (%.1fA) soc2=%d%% shore=%s",
+                 ble.batt2_v, ble.batt2_current_a, ble.soc2_pct, ble.shore_state);
     }
 }
 
-/* Non-blocking enqueue from MQTT callback so MQTT event task never stalls */
 static void on_mqtt_command(const char *fn, const char *cmd, const char *val_str,
                             int val_int, bool has_int, const char *req_id) {
-    /* Passkey injection must execute immediately even while pairing_flow waits */
     if (strcmp(fn, "ble") == 0 && strcmp(cmd, "passkey") == 0) {
         uint32_t pk = has_int ? (uint32_t)val_int : (uint32_t)strtoul(val_str, NULL, 10);
         esp_err_t err = ble_camper_submit_passkey(pk);
@@ -149,7 +168,7 @@ static void cmd_exec_task(void *arg) {
 
         if (strcmp(c.fn, "board") == 0 && strcmp(c.cmd, "ping") == 0) {
             print_diagnostics();
-            publish_now();
+            publish_now(true);
             wifi_mqtt_publish_cmd_result(c.req_id, true, true, "ok");
         } else if (strcmp(c.fn, "ble") == 0) {
             if (strcmp(c.cmd, "pair") == 0) {
@@ -177,7 +196,7 @@ static void cmd_exec_task(void *arg) {
             char reason[128] = "";
             esp_err_t err = ble_camper_send_command(c.fn, c.cmd, c.val_str,
                                                     &applied, reason, sizeof(reason));
-            publish_now();
+            publish_now(true);
             wifi_mqtt_publish_cmd_result(c.req_id, err == ESP_OK, applied, reason);
         } else {
             wifi_mqtt_publish_cmd_result(c.req_id, false, false, "unknown_command");
@@ -190,7 +209,7 @@ static void cli_task(void *arg) {
     char line[128];
     size_t pos = 0;
 
-    printf("\nBetterCalifornia Phase 2 CLI ready. Type 'help' + Enter.\n> ");
+    printf("\nBetterCalifornia Phase 3 CLI (Hybrid WiFi + 1NCE LTE-M) ready. Type 'help'.\n> ");
     fflush(stdout);
 
     while (1) {
@@ -205,7 +224,7 @@ static void cli_task(void *arg) {
             if (line[0] != '\0') {
                 if (strcmp(line, "help") == 0) {
                     printf("Commands:\n"
-                           "  status                     - Full Board + Modem + T7 BLE diagnostics\n"
+                           "  status                     - Full Board + LTE-M + T7 BLE diagnostics\n"
                            "  ble pair                   - Scan for VWCAMPER & start passkey pairing\n"
                            "  ble passkey <6-digits>     - Enter passkey shown on T7 camper display\n"
                            "  ble poll                   - Connect & read fresh T7 telemetry now\n"
@@ -276,7 +295,8 @@ void app_main(void) {
     }
     ESP_ERROR_CHECK(ret);
 
-    ESP_LOGI(TAG, "Starting BetterCalifornia Firmware (Phase 2 — T7 BLE) on %s", BOARD_MODEL_NAME);
+    ESP_LOGI(TAG, "Starting BetterCalifornia Firmware (Phase 3 — Hybrid WiFi + 1NCE LTE-M) on %s",
+             BOARD_MODEL_NAME);
 
     s_cmd_q = xQueueCreate(6, sizeof(queued_cmd_t));
     init_battery_adc();
@@ -285,7 +305,7 @@ void app_main(void) {
     sim7080g_query_info(&s_modem_info);
 
     ESP_ERROR_CHECK(ble_camper_init(on_ble_state_update));
-    ESP_ERROR_CHECK(wifi_mqtt_start(on_mqtt_command));
+    ESP_ERROR_CHECK(wifi_mqtt_start(on_mqtt_command, on_mqtt_connected));
 
     xTaskCreate(cmd_exec_task, "cmd_exec", 6144, NULL, 4, NULL);
     xTaskCreate(cli_task, "cli_task", 4096, NULL, 3, NULL);
@@ -293,7 +313,20 @@ void app_main(void) {
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(CONFIG_BCA_STATUS_INTERVAL_SEC * 1000));
         s_extra.adc_batt_mv = read_battery_adc_mv();
-        sim7080g_query_info(&s_modem_info);
-        publish_now();
+
+        if (!wifi_mqtt_is_connected()) continue;
+
+        if (wifi_mqtt_is_lte()) {
+            /* 1NCE data-saving mode: only send a board heartbeat every 30 min if idle */
+            int64_t now_s = esp_timer_get_time() / 1000000LL;
+            if ((now_s - s_last_pub_s) >= LTE_HEARTBEAT_INTERVAL_S) {
+                sim7080g_query_info(&s_modem_info);
+                publish_now(true);
+            }
+        } else {
+            /* WiFi is free: refresh modem telemetry & publish every 60 s */
+            sim7080g_query_info(&s_modem_info);
+            publish_now(true);
+        }
     }
 }
