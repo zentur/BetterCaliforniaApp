@@ -103,44 +103,69 @@ static void pub_disc(const char *component, const char *obj, const char *payload
     raw_publish(topic, payload, 1, true);
 }
 
+static int liion_mv_to_pct(int mv) {
+    /* Piecewise-linear curve for 18650 Li-Ion (KeePower P1838C) */
+    static const int pts[][2] = {
+        {4180, 100}, {4100, 92}, {4000, 82}, {3900, 70},
+        {3800, 55},  {3700, 38}, {3600, 20}, {3450, 8}, {3200, 0}
+    };
+    if (mv >= pts[0][0]) return 100;
+    const int n = (int)(sizeof(pts) / sizeof(pts[0]));
+    if (mv <= pts[n - 1][0]) return 0;
+    for (int i = 0; i < n - 1; i++) {
+        if (mv >= pts[i + 1][0]) {
+            int num = (mv - pts[i + 1][0]) * (pts[i][1] - pts[i + 1][1]);
+            int den = pts[i][0] - pts[i + 1][0];
+            return pts[i + 1][1] + (num + den / 2) / den;
+        }
+    }
+    return 0;
+}
+
 static void publish_ha_discovery_once(void) {
     if (s_ha_discovery_sent) return;
 
     const char *van = CONFIG_BCA_VAN_ID;
-    char dev[256];
-    char dev_short[96];
-    char p[768];
+    static char dev[256];
+    static char dev_short[96];
+    static char avty_van[384];
+    static char p[1152];
 
     snprintf(dev, sizeof(dev),
              "\"dev\":{\"ids\":[\"bca_%s\"],\"name\":\"VW California %s\",\"mf\":\"LilyGO/OpenCalifornia\",\"mdl\":\"%s\"}",
              van, van, BOARD_MODEL_NAME);
     snprintf(dev_short, sizeof(dev_short), "\"dev\":{\"ids\":[\"bca_%s\"]}", van);
 
+    /* Combined availability for vehicle controls/sensors: requires BOTH board online AND van reachable via BLE */
+    snprintf(avty_van, sizeof(avty_van),
+             "\"avty\":[{\"t\":\"%s\"},{\"t\":\"%s\",\"val_tpl\":\"{{ 'offline' if value_json.ble.status in ['unit_unreachable','unpaired'] else 'online' }}\"}],\"avty_mode\":\"all\"",
+             s_topic_avail, s_topic_status);
+
     /* 1. Air Heater Switch */
     snprintf(p, sizeof(p),
-             "{\"name\":\"Luftstandheizung\",\"unique_id\":\"bca_%s_airheater\",\"avty_t\":\"%s\","
+             "{\"name\":\"Luftstandheizung\",\"unique_id\":\"bca_%s_airheater\",%s,"
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ 'ON' if value_json.airheater.running else 'OFF' }}\","
              "\"cmd_t\":\"%s\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\",\"ic\":\"mdi:radiator\",%s}",
-             van, s_topic_avail, s_topic_status, s_topic_ha_heater_power, dev);
+             van, avty_van, s_topic_status, s_topic_ha_heater_power, dev);
     pub_disc("switch", "airheater", p);
 
     /* 2. Air Heater Level (1..10) */
     snprintf(p, sizeof(p),
-             "{\"name\":\"Heizstufe\",\"unique_id\":\"bca_%s_heater_level\",\"avty_t\":\"%s\","
+             "{\"name\":\"Heizstufe\",\"unique_id\":\"bca_%s_heater_level\",%s,"
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.airheater.level }}\","
              "\"cmd_t\":\"%s\",\"min\":1,\"max\":10,\"step\":1,\"ic\":\"mdi:thermometer\",%s}",
-             van, s_topic_avail, s_topic_status, s_topic_ha_heater_level, dev_short);
+             van, avty_van, s_topic_status, s_topic_ha_heater_level, dev_short);
     pub_disc("number", "heater_level", p);
 
     /* 3. Air Heater Runtime (10..120 min, step 10) */
     snprintf(p, sizeof(p),
-             "{\"name\":\"Heizung Laufzeit\",\"unique_id\":\"bca_%s_heater_runtime\",\"avty_t\":\"%s\","
+             "{\"name\":\"Heizung Laufzeit\",\"unique_id\":\"bca_%s_heater_runtime\",%s,"
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.airheater.running_time_min }}\","
              "\"cmd_t\":\"%s\",\"min\":10,\"max\":120,\"step\":10,\"unit_of_meas\":\"min\",\"ic\":\"mdi:timer\",%s}",
-             van, s_topic_avail, s_topic_status, s_topic_ha_heater_runtime, dev_short);
+             van, avty_van, s_topic_status, s_topic_ha_heater_runtime, dev_short);
     pub_disc("number", "heater_runtime", p);
 
-    /* 4. BLE Keep-Alive Poll Interval (0..120 min) */
+    /* 4. BLE Keep-Alive Poll Interval (0..120 min) — board setting, stays online */
     snprintf(p, sizeof(p),
              "{\"name\":\"BLE Keep-Alive Intervall\",\"unique_id\":\"bca_%s_ble_poll\",\"avty_t\":\"%s\","
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.ble.poll_interval_min }}\","
@@ -148,7 +173,7 @@ static void publish_ha_discovery_once(void) {
              van, s_topic_avail, s_topic_status, s_topic_ha_poll_min, dev_short);
     pub_disc("number", "ble_poll", p);
 
-    /* 5. Button: Poll T7 Now */
+    /* 5. Button: Poll T7 Now — board action, stays online */
     snprintf(p, sizeof(p),
              "{\"name\":\"Bus jetzt abfragen\",\"unique_id\":\"bca_%s_ble_poll_btn\",\"avty_t\":\"%s\","
              "\"cmd_t\":\"%s\",\"ic\":\"mdi:refresh\",%s}",
@@ -164,28 +189,42 @@ static void publish_ha_discovery_once(void) {
 
     /* 7. Camping Mode Switch */
     snprintf(p, sizeof(p),
-             "{\"name\":\"Campingmodus\",\"unique_id\":\"bca_%s_camping\",\"avty_t\":\"%s\","
+             "{\"name\":\"Campingmodus\",\"unique_id\":\"bca_%s_camping\",%s,"
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ 'ON' if value_json.camping.master_on else 'OFF' }}\","
              "\"cmd_t\":\"%s\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\",\"ic\":\"mdi:tent\",%s}",
-             van, s_topic_avail, s_topic_status, s_topic_ha_camping_master, dev_short);
+             van, avty_van, s_topic_status, s_topic_ha_camping_master, dev_short);
     pub_disc("switch", "camping", p);
 
-    /* 8. Leisure Battery Voltage & SoC */
+    /* 8. Leisure Battery Voltage & SoC + Ignition (vehicle-dependent) */
     snprintf(p, sizeof(p),
-             "{\"name\":\"Zweitbatterie Spannung\",\"unique_id\":\"bca_%s_batt2_v\",\"avty_t\":\"%s\","
+             "{\"name\":\"Zweitbatterie Spannung\",\"unique_id\":\"bca_%s_batt2_v\",%s,"
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.energy.batt2_v }}\","
              "\"unit_of_meas\":\"V\",\"dev_cla\":\"voltage\",%s}",
-             van, s_topic_avail, s_topic_status, dev_short);
+             van, avty_van, s_topic_status, dev_short);
     pub_disc("sensor", "batt2_v", p);
 
     snprintf(p, sizeof(p),
-             "{\"name\":\"Zweitbatterie Stand\",\"unique_id\":\"bca_%s_batt2_pct\",\"avty_t\":\"%s\","
+             "{\"name\":\"Zweitbatterie Stand\",\"unique_id\":\"bca_%s_batt2_pct\",%s,"
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.energy.soc2_pct }}\","
              "\"unit_of_meas\":\"%%\",\"dev_cla\":\"battery\",%s}",
-             van, s_topic_avail, s_topic_status, dev_short);
+             van, avty_van, s_topic_status, dev_short);
     pub_disc("sensor", "batt2_pct", p);
 
-    /* 9. BLE Status, Transport & Board Diagnostics */
+    snprintf(p, sizeof(p),
+             "{\"name\":\"Bus Zündung\",\"unique_id\":\"bca_%s_ignition\",%s,"
+             "\"stat_t\":\"%s\",\"val_tpl\":\"{{ 'ON' if value_json.vehicle.ignition_on else 'OFF' }}\","
+             "\"pl_on\":\"ON\",\"pl_off\":\"OFF\",\"dev_cla\":\"running\",\"ic\":\"mdi:key-variant\",%s}",
+             van, avty_van, s_topic_status, dev_short);
+    pub_disc("binary_sensor", "ignition", p);
+
+    /* 9. Board Diagnostics (stay online whenever board is online, HomeKit-friendly) */
+    snprintf(p, sizeof(p),
+             "{\"name\":\"Bus BLE Verbunden\",\"unique_id\":\"bca_%s_ble_conn\",\"avty_t\":\"%s\","
+             "\"stat_t\":\"%s\",\"val_tpl\":\"{{ 'OFF' if value_json.ble.status in ['unit_unreachable','unpaired'] else 'ON' }}\","
+             "\"pl_on\":\"ON\",\"pl_off\":\"OFF\",\"dev_cla\":\"connectivity\",\"ic\":\"mdi:bluetooth-connect\",%s}",
+             van, s_topic_avail, s_topic_status, dev_short);
+    pub_disc("binary_sensor", "ble_conn", p);
+
     snprintf(p, sizeof(p),
              "{\"name\":\"BLE Status\",\"unique_id\":\"bca_%s_ble_status\",\"avty_t\":\"%s\","
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.ble.status }}\","
@@ -208,11 +247,25 @@ static void publish_ha_discovery_once(void) {
     pub_disc("sensor", "board_batt", p);
 
     snprintf(p, sizeof(p),
+             "{\"name\":\"Tracker Batterie Stand\",\"unique_id\":\"bca_%s_board_batt_pct\",\"avty_t\":\"%s\","
+             "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.board.batt_pct }}\","
+             "\"unit_of_meas\":\"%%\",\"dev_cla\":\"battery\",%s}",
+             van, s_topic_avail, s_topic_status, dev_short);
+    pub_disc("sensor", "board_batt_pct", p);
+
+    snprintf(p, sizeof(p),
              "{\"name\":\"LTE-M Signal (CSQ)\",\"unique_id\":\"bca_%s_csq\",\"avty_t\":\"%s\","
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.board.rssi_csq }}\","
              "\"ic\":\"mdi:signal-cellular-3\",%s}",
              van, s_topic_avail, s_topic_status, dev_short);
     pub_disc("sensor", "csq", p);
+
+    snprintf(p, sizeof(p),
+             "{\"name\":\"LTE-M Signal\",\"unique_id\":\"bca_%s_rssi_dbm\",\"avty_t\":\"%s\","
+             "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.board.rssi_dbm }}\","
+             "\"unit_of_meas\":\"dBm\",\"dev_cla\":\"signal_strength\",%s}",
+             van, s_topic_avail, s_topic_status, dev_short);
+    pub_disc("sensor", "rssi_dbm", p);
 
     s_ha_discovery_sent = true;
     ESP_LOGI(TAG, "Published Home Assistant MQTT Discovery configs (once per boot)");
@@ -553,13 +606,24 @@ esp_err_t wifi_mqtt_publish_status(const bca_board_extra_t *extra,
     cJSON_AddStringToObject(root, "transport", wifi_mqtt_transport_name());
 
     cJSON *board = cJSON_AddObjectToObject(root, "board");
-    cJSON_AddNumberToObject(board, "batt_mv", extra->adc_batt_mv > 0 ? extra->adc_batt_mv : modem->batt_mv);
-    if (modem->batt_pct >= 0) cJSON_AddNumberToObject(board, "batt_pct", modem->batt_pct);
-    else cJSON_AddNullToObject(board, "batt_pct");
+    int batt_mv = extra->adc_batt_mv > 0 ? extra->adc_batt_mv : modem->batt_mv;
+    cJSON_AddNumberToObject(board, "batt_mv", batt_mv);
+    if (extra->adc_batt_mv > 0) {
+        cJSON_AddNumberToObject(board, "batt_pct", liion_mv_to_pct(extra->adc_batt_mv));
+    } else if (modem->batt_pct >= 0) {
+        cJSON_AddNumberToObject(board, "batt_pct", modem->batt_pct);
+    } else {
+        cJSON_AddNullToObject(board, "batt_pct");
+    }
     cJSON_AddBoolToObject(board, "modem_ready", modem->responsive);
     cJSON_AddStringToObject(board, "modem_model", modem->model);
     cJSON_AddBoolToObject(board, "sim_ready", modem->sim_ready);
     cJSON_AddNumberToObject(board, "rssi_csq", modem->rssi_csq);
+    if (modem->rssi_csq >= 0 && modem->rssi_csq <= 31) {
+        cJSON_AddNumberToObject(board, "rssi_dbm", -113 + (modem->rssi_csq * 2));
+    } else {
+        cJSON_AddNullToObject(board, "rssi_dbm");
+    }
 
     cJSON *j_ble = cJSON_AddObjectToObject(root, "ble");
     cJSON_AddBoolToObject(j_ble, "paired", ble->paired);

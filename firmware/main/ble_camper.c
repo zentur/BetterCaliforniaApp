@@ -736,49 +736,59 @@ static esp_err_t ensure_connected_and_read(bool need_arm) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    enforce_cooldown();
+    for (int attempt = 0; attempt < 2; attempt++) {
+        enforce_cooldown();
 
-    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
-        snprintf(s_snap.ble_status, sizeof(s_snap.ble_status), "connecting");
-        xSemaphoreGive(s_lock);
-    }
-
-    xEventGroupClearBits(s_ev, EV_CONNECTED | EV_CONNECT_FAIL | EV_DISCONNECTED);
-    int rc = ble_gap_connect(s_own_addr_type, &peer, 10000, NULL, gap_event_cb, NULL);
-    if (rc != 0) {
-        ESP_LOGW(TAG, "ble_gap_connect failed rc=%d", rc);
-        return ESP_FAIL;
-    }
-
-    EventBits_t b = xEventGroupWaitBits(s_ev, EV_CONNECTED | EV_CONNECT_FAIL,
-                                        pdTRUE, pdFALSE, pdMS_TO_TICKS(11000));
-    if (!(b & EV_CONNECTED)) {
         if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
-            snprintf(s_snap.ble_status, sizeof(s_snap.ble_status), "unit_unreachable");
+            snprintf(s_snap.ble_status, sizeof(s_snap.ble_status), "connecting");
             xSemaphoreGive(s_lock);
         }
-        notify_update();
-        return ESP_ERR_TIMEOUT;
-    }
 
-    /* Re-encrypt using stored LTK */
-    xEventGroupClearBits(s_ev, EV_ENC_DONE);
-    rc = ble_gap_security_initiate(s_conn_handle);
-    if (rc != 0) {
-        disconnect_clean();
-        return ESP_FAIL;
-    }
-    b = xEventGroupWaitBits(s_ev, EV_ENC_DONE | EV_DISCONNECTED,
-                            pdTRUE, pdFALSE, pdMS_TO_TICKS(10000));
-    if (!(b & EV_ENC_DONE) || s_enc_status != 0) {
-        ESP_LOGW(TAG, "Re-encryption failed (status=%d)", s_enc_status);
-        disconnect_clean();
-        if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
-            snprintf(s_snap.ble_status, sizeof(s_snap.ble_status), "enc_failed");
-            xSemaphoreGive(s_lock);
+        xEventGroupClearBits(s_ev, EV_CONNECTED | EV_CONNECT_FAIL | EV_DISCONNECTED);
+        int rc = ble_gap_connect(s_own_addr_type, &peer, 10000, NULL, gap_event_cb, NULL);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "ble_gap_connect failed rc=%d", rc);
+            return ESP_FAIL;
         }
-        notify_update();
-        return ESP_FAIL;
+
+        EventBits_t b = xEventGroupWaitBits(s_ev, EV_CONNECTED | EV_CONNECT_FAIL,
+                                            pdTRUE, pdFALSE, pdMS_TO_TICKS(11000));
+        if (!(b & EV_CONNECTED)) {
+            if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+                snprintf(s_snap.ble_status, sizeof(s_snap.ble_status), "unit_unreachable");
+                xSemaphoreGive(s_lock);
+            }
+            notify_update();
+            return ESP_ERR_TIMEOUT;
+        }
+
+        /* Re-encrypt using stored LTK (retry once on transient T7 CU drop) */
+        xEventGroupClearBits(s_ev, EV_ENC_DONE);
+        rc = ble_gap_security_initiate(s_conn_handle);
+        if (rc != 0) {
+            disconnect_clean();
+            if (attempt == 0) {
+                ESP_LOGW(TAG, "Security initiate failed (rc=%d), retrying once after cooldown...", rc);
+                continue;
+            }
+            return ESP_FAIL;
+        }
+        b = xEventGroupWaitBits(s_ev, EV_ENC_DONE | EV_DISCONNECTED,
+                                pdTRUE, pdFALSE, pdMS_TO_TICKS(10000));
+        if (!(b & EV_ENC_DONE) || s_enc_status != 0) {
+            ESP_LOGW(TAG, "Re-encryption failed (status=%d, attempt=%d)", s_enc_status, attempt + 1);
+            disconnect_clean();
+            if (attempt == 0) {
+                continue;
+            }
+            if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+                snprintf(s_snap.ble_status, sizeof(s_snap.ble_status), "enc_failed");
+                xSemaphoreGive(s_lock);
+            }
+            notify_update();
+            return ESP_FAIL;
+        }
+        break;
     }
 
     if (gatt_discover() != 0) {
