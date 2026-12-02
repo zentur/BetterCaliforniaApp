@@ -26,6 +26,7 @@ typedef enum {
 } active_transport_t;
 
 static esp_mqtt_client_handle_t s_wifi_mqtt = NULL;
+static volatile bool s_wifi_mqtt_started = false;
 static volatile bool s_wifi_ip_up = false;
 static volatile bool s_wifi_mqtt_up = false;
 static volatile bool s_wifi_running = false;
@@ -364,6 +365,7 @@ static void wifi_mqtt_event_handler(void *arg, esp_event_base_t base, int32_t ev
             if (s_lte_mqtt_up) {
                 sim7080g_mqtt_disconnect();
                 s_lte_mqtt_up = false;
+                vTaskDelay(pdMS_TO_TICKS(200));
             }
             s_wifi_mqtt_up = true;
             s_active = TRANS_WIFI;
@@ -396,7 +398,18 @@ static void wifi_mqtt_event_handler(void *arg, esp_event_base_t base, int32_t ev
 }
 
 static void start_wifi_mqtt_client(void) {
-    if (s_wifi_mqtt || strlen(CONFIG_BCA_MQTT_URI) == 0) return;
+    if (strlen(CONFIG_BCA_MQTT_URI) == 0) return;
+
+    if (s_wifi_mqtt) {
+        if (!s_wifi_mqtt_started) {
+            if (esp_mqtt_client_start(s_wifi_mqtt) == ESP_OK) {
+                s_wifi_mqtt_started = true;
+            }
+        } else if (!s_wifi_mqtt_up) {
+            esp_mqtt_client_reconnect(s_wifi_mqtt);
+        }
+        return;
+    }
 
     esp_mqtt_client_config_t cfg = {
         .broker.address.uri = CONFIG_BCA_MQTT_URI,
@@ -417,7 +430,39 @@ static void start_wifi_mqtt_client(void) {
     s_wifi_mqtt = esp_mqtt_client_init(&cfg);
     if (!s_wifi_mqtt) return;
     esp_mqtt_client_register_event(s_wifi_mqtt, ESP_EVENT_ANY_ID, wifi_mqtt_event_handler, NULL);
-    esp_mqtt_client_start(s_wifi_mqtt);
+    if (esp_mqtt_client_start(s_wifi_mqtt) == ESP_OK) {
+        s_wifi_mqtt_started = true;
+    }
+}
+
+static void stop_wifi_quietly(void) {
+    if (s_wifi_mqtt && s_wifi_mqtt_started) {
+        esp_mqtt_client_stop(s_wifi_mqtt);
+        s_wifi_mqtt_started = false;
+        s_wifi_mqtt_up = false;
+        if (s_active == TRANS_WIFI) s_active = TRANS_NONE;
+    }
+    if (s_wifi_running) {
+        s_wifi_running = false;
+        esp_wifi_stop();
+    }
+}
+
+static bool try_wifi_probe(int max_wait_s) {
+    if (strlen(CONFIG_BCA_WIFI_SSID) == 0) return false;
+    ESP_LOGI(TAG, "Probing home WiFi '%s' for up to %d s...", CONFIG_BCA_WIFI_SSID, max_wait_s);
+    if (!s_wifi_running) {
+        if (esp_wifi_start() != ESP_OK) return false;
+    }
+    for (int i = 0; i < max_wait_s; i++) {
+        if (s_wifi_mqtt_up) return true;
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    if (!s_wifi_mqtt_up) {
+        stop_wifi_quietly();
+        return false;
+    }
+    return true;
 }
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
@@ -487,6 +532,9 @@ static void transport_supervisor_task(void *arg) {
     (void)arg;
     const bool has_wifi_cfg = strlen(CONFIG_BCA_WIFI_SSID) > 0;
     int lte_backoff_s = 30;
+    int lte_fail_count = 0;
+    int64_t last_lte_check_s = 0;
+    int64_t last_wifi_probe_s = 0;
 
     if (has_wifi_cfg) {
         ESP_LOGI(TAG, "Waiting up to %d s for WiFi '%s' before LTE-M fallback...",
@@ -495,33 +543,78 @@ static void transport_supervisor_task(void *arg) {
             if (s_wifi_mqtt_up) break;
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
+        last_wifi_probe_s = esp_timer_get_time() / 1000000LL;
     }
 
     while (1) {
+        int64_t now_s = esp_timer_get_time() / 1000000LL;
+
         /* If WiFi is connected & MQTT is up, stay on WiFi (0 bytes 1NCE!) */
         if (s_wifi_mqtt_up) {
             lte_backoff_s = 30;
+            lte_fail_count = 0;
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }
 
-        /* If WiFi was trying but failed, pause WiFi radio to save power & BLE coexistence */
+        /* If WiFi was running but lost IP/MQTT, pause WiFi radio to save power & BLE coexistence */
         if (has_wifi_cfg && s_wifi_running && !s_wifi_ip_up) {
             ESP_LOGW(TAG, "WiFi unavailable — pausing WiFi STA and switching to 1NCE LTE-M");
-            s_wifi_running = false;
-            esp_wifi_stop();
+            stop_wifi_quietly();
         }
 
 #if CONFIG_BCA_LTE_ENABLE
+        /* Local UART healthcheck every 60 s (0 cellular bytes) to catch silent NAT/tower drops */
+        if (s_lte_mqtt_up && (now_s - last_lte_check_s) >= 60) {
+            last_lte_check_s = now_s;
+            if (!sim7080g_mqtt_verify_connected()) {
+                s_lte_mqtt_up = false;
+                if (s_active == TRANS_LTE) s_active = TRANS_NONE;
+            }
+        }
+
+        /* Periodically check if we arrived back home in WiFi range (every 30 min) to save 1NCE */
+        if (has_wifi_cfg && s_lte_mqtt_up && (now_s - last_wifi_probe_s) >= 1800) {
+            last_wifi_probe_s = now_s;
+            if (try_wifi_probe(12)) {
+                ESP_LOGI(TAG, "Switched back to home WiFi — 1NCE LTE-M paused");
+                continue;
+            }
+        }
+
         if (!s_lte_mqtt_up || !sim7080g_mqtt_is_connected()) {
             s_lte_mqtt_up = false;
             if (s_active == TRANS_LTE) s_active = TRANS_NONE;
 
+            /* Before spending a fresh LTE-M TLS handshake, briefly check if home WiFi is available */
+            if (has_wifi_cfg && (now_s - last_wifi_probe_s) >= 60) {
+                last_wifi_probe_s = now_s;
+                if (try_wifi_probe(15)) {
+                    ESP_LOGI(TAG, "Recovered via home WiFi!");
+                    lte_backoff_s = 30;
+                    lte_fail_count = 0;
+                    continue;
+                }
+            }
+
             if (bring_up_lte_mqtt() == ESP_OK) {
                 lte_backoff_s = 30;
+                lte_fail_count = 0;
+                last_lte_check_s = esp_timer_get_time() / 1000000LL;
             } else {
-                ESP_LOGW(TAG, "LTE-M MQTTS connect failed; retrying in %d s (1NCE data-safe backoff)",
-                         lte_backoff_s);
+                lte_fail_count++;
+                if (lte_fail_count == 2) {
+                    /* Clear potentially stale PDP/NAT context before next attempt */
+                    sim7080g_lte_reset_pdp();
+                } else if (lte_fail_count >= 3 && (lte_fail_count % 3) == 0) {
+                    ESP_LOGW(TAG, "Multiple LTE-M reconnect failures (%d) — power-cycling SIM7080G...",
+                             lte_fail_count);
+                    sim7080g_power_off();
+                    vTaskDelay(pdMS_TO_TICKS(2000));
+                    sim7080g_power_on();
+                }
+                ESP_LOGW(TAG, "LTE-M MQTTS connect failed (#%d); retrying in %d s (1NCE data-safe backoff)",
+                         lte_fail_count, lte_backoff_s);
                 vTaskDelay(pdMS_TO_TICKS(lte_backoff_s * 1000));
                 if (lte_backoff_s < 300) lte_backoff_s *= 2;
                 continue;

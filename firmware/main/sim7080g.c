@@ -489,6 +489,17 @@ esp_err_t sim7080g_lte_attach(const char *apn, uint32_t timeout_ms) {
     return ESP_FAIL;
 }
 
+esp_err_t sim7080g_lte_reset_pdp(void) {
+    if (!s_initialized) return ESP_ERR_INVALID_STATE;
+    ESP_LOGW(TAG, "Resetting SIM7080G MQTT & PDP context 0...");
+    s_mqtt_connected = false;
+    s_pdp_active = false;
+    s_ip_addr[0] = '\0';
+    sim7080g_send_at("AT+SMDISC", NULL, 0, 3000);
+    sim7080g_send_at("AT+CNACT=0,0", NULL, 0, 5000);
+    return ESP_OK;
+}
+
 static esp_err_t ensure_isrg_root_ca_installed(void) {
     const size_t pem_len = strlen(ISRG_ROOT_X1_PEM);
     char resp[128];
@@ -670,6 +681,11 @@ esp_err_t sim7080g_mqtt_publish(const char *topic, const char *payload, int qos,
     }
 
     xSemaphoreGive(s_at_lock);
+
+    if (res != ESP_OK) {
+        ESP_LOGW(TAG, "AT+SMPUB failed (%s) — verifying modem MQTT state...", esp_err_to_name(res));
+        sim7080g_mqtt_verify_connected();
+    }
     return res;
 }
 
@@ -680,4 +696,25 @@ esp_err_t sim7080g_mqtt_disconnect(void) {
 
 bool sim7080g_mqtt_is_connected(void) {
     return s_mqtt_connected;
+}
+
+bool sim7080g_mqtt_verify_connected(void) {
+    if (!s_initialized || !s_mqtt_connected) return false;
+
+    /* Purely local UART query (0 cellular bytes) to catch silent TCP/NAT drops */
+    char resp[128] = {0};
+    esp_err_t err = sim7080g_send_at("AT+SMSTATE?", resp, sizeof(resp), 2000);
+    bool alive = (err == ESP_OK &&
+                  (strstr(resp, "+SMSTATE: 1") != NULL || strstr(resp, "+SMSTATE: 2") != NULL));
+    if (!alive) {
+        ESP_LOGW(TAG, "Modem MQTT healthcheck FAILED (err=%s, resp='%s') — marking disconnected",
+                 esp_err_to_name(err), resp);
+        bool was = s_mqtt_connected;
+        s_mqtt_connected = false;
+        if (was && s_mqtt_disc_cb) {
+            s_mqtt_disc_cb();
+        }
+        return false;
+    }
+    return true;
 }

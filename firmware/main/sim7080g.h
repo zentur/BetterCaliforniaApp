@@ -34,6 +34,7 @@ esp_err_t sim7080g_read_gnss(char *buf, size_t buf_size);
 
 /* Phase 3: Native SIM7080G LTE Cat-M1 & MQTTS (ultra-low data overhead for 1NCE) */
 esp_err_t sim7080g_lte_attach(const char *apn, uint32_t timeout_ms);
+esp_err_t sim7080g_lte_reset_pdp(void);
 esp_err_t sim7080g_mqtt_connect(const char *host, int port, bool use_tls,
                                 const char *client_id, const char *username, const char *password,
                                 int keepalive_sec, const char *lwt_topic, const char *lwt_msg,
@@ -42,3 +43,4 @@ esp_err_t sim7080g_mqtt_subscribe(const char *topic, int qos);
 esp_err_t sim7080g_mqtt_publish(const char *topic, const char *payload, int qos, bool retain);
 esp_err_t sim7080g_mqtt_disconnect(void);
 bool sim7080g_mqtt_is_connected(void);
+bool sim7080g_mqtt_verify_connected(void);
