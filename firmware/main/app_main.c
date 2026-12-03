@@ -4,6 +4,7 @@
 
 #include "ble_camper.h"
 #include "board_pins.h"
+#include "sht4x.h"
 #include "sim7080g.h"
 #include "wifi_mqtt.h"
 
@@ -72,6 +73,16 @@ static int read_battery_adc_mv(void) {
     return mv * 2;
 }
 
+static void refresh_board_sensors(void) {
+    s_extra.adc_batt_mv = read_battery_adc_mv();
+    float t = 0.0f, rh = 0.0f;
+    if (sht4x_is_present() && sht4x_read(&t, &rh) == ESP_OK) {
+        s_extra.has_env = true;
+        s_extra.temp_c = t;
+        s_extra.humidity_pct = rh;
+    }
+}
+
 static void publish_now(bool force) {
     if (!wifi_mqtt_is_connected()) return;
     int64_t now_s = esp_timer_get_time() / 1000000LL;
@@ -81,7 +92,7 @@ static void publish_now(bool force) {
 
     ble_camper_snapshot_t ble;
     ble_camper_get_snapshot(&ble);
-    s_extra.adc_batt_mv = read_battery_adc_mv();
+    refresh_board_sensors();
     if (wifi_mqtt_publish_status(&s_extra, &s_modem_info, &ble) == ESP_OK) {
         s_last_pub_s = now_s;
     }
@@ -98,13 +109,13 @@ static void on_ble_state_update(void) {
 }
 
 static void on_mqtt_connected(void) {
-    s_extra.adc_batt_mv = read_battery_adc_mv();
+    refresh_board_sensors();
     sim7080g_query_info(&s_modem_info);
     publish_now(true);
 }
 
 static void print_diagnostics(void) {
-    s_extra.adc_batt_mv = read_battery_adc_mv();
+    refresh_board_sensors();
     sim7080g_query_info(&s_modem_info);
     ble_camper_snapshot_t ble;
     ble_camper_get_snapshot(&ble);
@@ -112,6 +123,13 @@ static void print_diagnostics(void) {
     ESP_LOGI(TAG, "=== %s Diagnostics ===", BOARD_MODEL_NAME);
     ESP_LOGI(TAG, "  Uptime      : %lld s", esp_timer_get_time() / 1000000LL);
     ESP_LOGI(TAG, "  ADC Battery : %d mV (GPIO %d)", s_extra.adc_batt_mv, BOARD_BAT_ADC_PIN);
+    if (s_extra.has_env) {
+        ESP_LOGI(TAG, "  SHT4x Env   : %.1f C / %.1f %%RH (QWIIC SDA=%d SCL=%d)",
+                 s_extra.temp_c, s_extra.humidity_pct, BOARD_I2C_SDA_PIN, BOARD_I2C_SCL_PIN);
+    } else {
+        ESP_LOGI(TAG, "  SHT4x Env   : not detected (QWIIC SDA=%d SCL=%d)",
+                 BOARD_I2C_SDA_PIN, BOARD_I2C_SCL_PIN);
+    }
     ESP_LOGI(TAG, "  SIM7080G    : %s (model='%s', imei='%s')",
              s_modem_info.responsive ? "ONLINE" : "OFFLINE",
              s_modem_info.model, s_modem_info.imei);
@@ -300,6 +318,7 @@ void app_main(void) {
 
     s_cmd_q = xQueueCreate(6, sizeof(queued_cmd_t));
     init_battery_adc();
+    sht4x_init();
     ESP_ERROR_CHECK(sim7080g_init());
     sim7080g_power_on();
     sim7080g_query_info(&s_modem_info);

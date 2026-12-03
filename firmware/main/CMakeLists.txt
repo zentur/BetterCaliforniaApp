@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "app_main.c"
         "ble_camper.c"
+        "sht4x.c"
         "sim7080g.c"
         "wifi_mqtt.c"
     INCLUDE_DIRS

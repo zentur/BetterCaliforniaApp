@@ -7,6 +7,9 @@
 
 typedef struct {
     int adc_batt_mv;
+    bool has_env;
+    float temp_c;
+    float humidity_pct;
 } bca_board_extra_t;
 
 typedef void (*bca_cmd_cb_t)(const char *fn, const char *cmd, const char *val_str,

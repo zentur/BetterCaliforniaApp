@@ -1,6 +1,8 @@
 #include "wifi_mqtt.h"
 #include "board_pins.h"
+#include "sht4x.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -267,6 +269,23 @@ static void publish_ha_discovery_once(void) {
              "\"unit_of_meas\":\"dBm\",\"dev_cla\":\"signal_strength\",%s}",
              van, s_topic_avail, s_topic_status, dev_short);
     pub_disc("sensor", "rssi_dbm", p);
+
+    /* 10. SHT4x Interior Temperature & Humidity (QWIIC I2C, native HomeKit sensors) */
+    if (sht4x_is_present()) {
+        snprintf(p, sizeof(p),
+                 "{\"name\":\"Innentemperatur\",\"unique_id\":\"bca_%s_env_temp\",\"avty_t\":\"%s\","
+                 "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.env.temp_c }}\","
+                 "\"unit_of_meas\":\"°C\",\"dev_cla\":\"temperature\",\"stat_cla\":\"measurement\",%s}",
+                 van, s_topic_avail, s_topic_status, dev_short);
+        pub_disc("sensor", "env_temp", p);
+
+        snprintf(p, sizeof(p),
+                 "{\"name\":\"Innenluftfeuchte\",\"unique_id\":\"bca_%s_env_hum\",\"avty_t\":\"%s\","
+                 "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.env.humidity_pct }}\","
+                 "\"unit_of_meas\":\"%%\",\"dev_cla\":\"humidity\",\"stat_cla\":\"measurement\",%s}",
+                 van, s_topic_avail, s_topic_status, dev_short);
+        pub_disc("sensor", "env_hum", p);
+    }
 
     s_ha_discovery_sent = true;
     ESP_LOGI(TAG, "Published Home Assistant MQTT Discovery configs (once per boot)");
@@ -751,6 +770,15 @@ esp_err_t wifi_mqtt_publish_status(const bca_board_extra_t *extra,
     cJSON *vehicle = cJSON_AddObjectToObject(root, "vehicle");
     if (ble->has_vehicle) cJSON_AddBoolToObject(vehicle, "ignition_on", ble->ignition_on);
     else cJSON_AddNullToObject(vehicle, "ignition_on");
+
+    cJSON *env = cJSON_AddObjectToObject(root, "env");
+    if (extra->has_env) {
+        cJSON_AddNumberToObject(env, "temp_c", (double)roundf(extra->temp_c * 10.0f) / 10.0);
+        cJSON_AddNumberToObject(env, "humidity_pct", (double)roundf(extra->humidity_pct * 10.0f) / 10.0);
+    } else {
+        cJSON_AddNullToObject(env, "temp_c");
+        cJSON_AddNullToObject(env, "humidity_pct");
+    }
 
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
