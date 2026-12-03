@@ -5,9 +5,10 @@ export interface BoardStatus {
   modem_ready: boolean;
   modem_model: string;
   sim_ready: boolean;
-  sim_state: string;
+  sim_state?: string;
   rssi_csq: number;
-  gnss_on: boolean;
+  rssi_dbm?: number | null;
+  gnss_on?: boolean;
 }
 
 export interface BleStatus {
@@ -66,6 +67,10 @@ export interface CamperStatus {
   };
   vehicle?: {
     ignition_on: boolean | null;
+  };
+  env?: {
+    temp_c: number | null;
+    humidity_pct: number | null;
   };
 }
 

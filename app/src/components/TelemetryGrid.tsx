@@ -47,11 +47,31 @@ export function TelemetryGrid({ status }: Props) {
       ? `vor ${Math.floor(status.ble.last_poll_age_s / 60)}m`
       : 'nie';
 
-  const boardBattV = status.board.batt_mv > 0 ? `${(status.board.batt_mv / 1000).toFixed(2)} V` : '—';
-  const csq = status.board.rssi_csq === 99 ? 'Kein LTE' : `CSQ ${status.board.rssi_csq}`;
+  const boardBattV =
+    status.board.batt_mv > 0
+      ? `${(status.board.batt_mv / 1000).toFixed(2)} V${status.board.batt_pct != null ? ` (${status.board.batt_pct}%)` : ''}`
+      : '—';
+  const sig =
+    status.board.rssi_dbm != null
+      ? `${status.board.rssi_dbm} dBm`
+      : status.board.rssi_csq === 99
+        ? 'Kein LTE'
+        : `CSQ ${status.board.rssi_csq}`;
+
+  const tempVal =
+    status.env?.temp_c != null ? `${status.env.temp_c.toFixed(1)} °C` : '—';
+  const humPart =
+    status.env?.humidity_pct != null ? `${status.env.humidity_pct.toFixed(0)} % rF` : 'Kein SHT4x';
+  const frostHint =
+    status.env?.temp_c != null && status.env.temp_c <= 0
+      ? ' · Frost!'
+      : status.env?.temp_c != null && status.env.temp_c <= 3
+        ? ' · Frostgefahr'
+        : '';
 
   return (
     <View style={styles.grid}>
+      <Tile label="Innenraum (SHT4x)" value={tempVal} sub={`${humPart}${frostHint}`} />
       <Tile label="Zweitbatterie" value={batt2} sub={soc2Sub} />
       <Tile label="Campingmodus" value={campingVal} sub={campingSub} />
       <Tile
@@ -70,7 +90,7 @@ export function TelemetryGrid({ status }: Props) {
       <Tile
         label="LilyGO & Modem"
         value={boardBattV}
-        sub={`${status.board.modem_model || 'SIM7080G'} · ${csq}`}
+        sub={`${status.transport.toUpperCase()} · ${sig}`}
       />
     </View>
   );
