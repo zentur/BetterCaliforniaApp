@@ -129,15 +129,25 @@ static void publish_ha_discovery_once(void) {
     if (s_ha_discovery_sent) return;
 
     const char *van = CONFIG_BCA_VAN_ID;
-    static char dev[256];
-    static char dev_short[96];
+    static char dev_van[256];
+    static char dev_van_short[96];
+    static char dev_trk[256];
+    static char dev_trk_short[96];
     static char avty_van[384];
     static char p[1152];
 
-    snprintf(dev, sizeof(dev),
-             "\"dev\":{\"ids\":[\"bca_%s\"],\"name\":\"VW California %s\",\"mf\":\"LilyGO/OpenCalifornia\",\"mdl\":\"%s\"}",
+    /* Two separate HA devices so HomeKit automatically links the right battery % to each:
+     * - VW California <van>         -> Zweitbatterie Stand (%) on Heater / Camping switches
+     * - VW California <van> Tracker -> Tracker Batterie Stand (%) on Temp / Humidity sensors */
+    snprintf(dev_van, sizeof(dev_van),
+             "\"dev\":{\"ids\":[\"bca_%s\"],\"name\":\"VW California %s\",\"mf\":\"Volkswagen / OpenCalifornia\",\"mdl\":\"California T7\"}",
+             van, van);
+    snprintf(dev_van_short, sizeof(dev_van_short), "\"dev\":{\"ids\":[\"bca_%s\"]}", van);
+
+    snprintf(dev_trk, sizeof(dev_trk),
+             "\"dev\":{\"ids\":[\"bca_%s_tracker\"],\"name\":\"VW California %s Tracker\",\"mf\":\"LilyGO\",\"mdl\":\"%s\"}",
              van, van, BOARD_MODEL_NAME);
-    snprintf(dev_short, sizeof(dev_short), "\"dev\":{\"ids\":[\"bca_%s\"]}", van);
+    snprintf(dev_trk_short, sizeof(dev_trk_short), "\"dev\":{\"ids\":[\"bca_%s_tracker\"]}", van);
 
     /* Combined availability for vehicle controls/sensors: requires BOTH board online AND van reachable via BLE */
     snprintf(avty_van, sizeof(avty_van),
@@ -149,7 +159,7 @@ static void publish_ha_discovery_once(void) {
              "{\"name\":\"Luftstandheizung\",\"unique_id\":\"bca_%s_airheater\",%s,"
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ 'ON' if value_json.airheater.running else 'OFF' }}\","
              "\"cmd_t\":\"%s\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\",\"ic\":\"mdi:radiator\",%s}",
-             van, avty_van, s_topic_status, s_topic_ha_heater_power, dev);
+             van, avty_van, s_topic_status, s_topic_ha_heater_power, dev_van);
     pub_disc("switch", "airheater", p);
 
     /* 2. Air Heater Level (1..10) */
@@ -157,7 +167,7 @@ static void publish_ha_discovery_once(void) {
              "{\"name\":\"Heizstufe\",\"unique_id\":\"bca_%s_heater_level\",%s,"
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.airheater.level }}\","
              "\"cmd_t\":\"%s\",\"min\":1,\"max\":10,\"step\":1,\"ic\":\"mdi:thermometer\",%s}",
-             van, avty_van, s_topic_status, s_topic_ha_heater_level, dev_short);
+             van, avty_van, s_topic_status, s_topic_ha_heater_level, dev_van_short);
     pub_disc("number", "heater_level", p);
 
     /* 3. Air Heater Runtime (10..120 min, step 10) */
@@ -165,22 +175,22 @@ static void publish_ha_discovery_once(void) {
              "{\"name\":\"Heizung Laufzeit\",\"unique_id\":\"bca_%s_heater_runtime\",%s,"
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.airheater.running_time_min }}\","
              "\"cmd_t\":\"%s\",\"min\":10,\"max\":120,\"step\":10,\"unit_of_meas\":\"min\",\"ic\":\"mdi:timer\",%s}",
-             van, avty_van, s_topic_status, s_topic_ha_heater_runtime, dev_short);
+             van, avty_van, s_topic_status, s_topic_ha_heater_runtime, dev_van_short);
     pub_disc("number", "heater_runtime", p);
 
-    /* 4. BLE Keep-Alive Poll Interval (0..120 min) — board setting, stays online */
+    /* 4. BLE Keep-Alive Poll Interval (0..120 min) — tracker setting, stays online */
     snprintf(p, sizeof(p),
              "{\"name\":\"BLE Keep-Alive Intervall\",\"unique_id\":\"bca_%s_ble_poll\",\"avty_t\":\"%s\","
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.ble.poll_interval_min }}\","
              "\"cmd_t\":\"%s\",\"min\":0,\"max\":120,\"step\":5,\"unit_of_meas\":\"min\",\"ic\":\"mdi:bluetooth-connect\",%s}",
-             van, s_topic_avail, s_topic_status, s_topic_ha_poll_min, dev_short);
+             van, s_topic_avail, s_topic_status, s_topic_ha_poll_min, dev_trk);
     pub_disc("number", "ble_poll", p);
 
-    /* 5. Button: Poll T7 Now — board action, stays online */
+    /* 5. Button: Poll T7 Now — tracker action, stays online */
     snprintf(p, sizeof(p),
              "{\"name\":\"Bus jetzt abfragen\",\"unique_id\":\"bca_%s_ble_poll_btn\",\"avty_t\":\"%s\","
              "\"cmd_t\":\"%s\",\"ic\":\"mdi:refresh\",%s}",
-             van, s_topic_avail, s_topic_ha_poll_press, dev_short);
+             van, s_topic_avail, s_topic_ha_poll_press, dev_trk_short);
     pub_disc("button", "ble_poll_btn", p);
 
     /* 6. Clear unfitted vehicle entities (WiFi only to save 1NCE packets) */
@@ -195,7 +205,7 @@ static void publish_ha_discovery_once(void) {
              "{\"name\":\"Campingmodus\",\"unique_id\":\"bca_%s_camping\",%s,"
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ 'ON' if value_json.camping.master_on else 'OFF' }}\","
              "\"cmd_t\":\"%s\",\"pl_on\":\"ON\",\"pl_off\":\"OFF\",\"ic\":\"mdi:tent\",%s}",
-             van, avty_van, s_topic_status, s_topic_ha_camping_master, dev_short);
+             van, avty_van, s_topic_status, s_topic_ha_camping_master, dev_van_short);
     pub_disc("switch", "camping", p);
 
     /* 8. Leisure Battery Voltage & SoC + Ignition (vehicle-dependent) */
@@ -203,87 +213,87 @@ static void publish_ha_discovery_once(void) {
              "{\"name\":\"Zweitbatterie Spannung\",\"unique_id\":\"bca_%s_batt2_v\",%s,"
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.energy.batt2_v }}\","
              "\"unit_of_meas\":\"V\",\"dev_cla\":\"voltage\",%s}",
-             van, avty_van, s_topic_status, dev_short);
+             van, avty_van, s_topic_status, dev_van_short);
     pub_disc("sensor", "batt2_v", p);
 
     snprintf(p, sizeof(p),
              "{\"name\":\"Zweitbatterie Stand\",\"unique_id\":\"bca_%s_batt2_pct\",%s,"
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.energy.soc2_pct }}\","
              "\"unit_of_meas\":\"%%\",\"dev_cla\":\"battery\",%s}",
-             van, avty_van, s_topic_status, dev_short);
+             van, avty_van, s_topic_status, dev_van_short);
     pub_disc("sensor", "batt2_pct", p);
 
     snprintf(p, sizeof(p),
              "{\"name\":\"Bus Zündung\",\"unique_id\":\"bca_%s_ignition\",%s,"
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ 'ON' if value_json.vehicle.ignition_on else 'OFF' }}\","
              "\"pl_on\":\"ON\",\"pl_off\":\"OFF\",\"dev_cla\":\"running\",\"ic\":\"mdi:key-variant\",%s}",
-             van, avty_van, s_topic_status, dev_short);
+             van, avty_van, s_topic_status, dev_van_short);
     pub_disc("binary_sensor", "ignition", p);
 
-    /* 9. Board Diagnostics (stay online whenever board is online, HomeKit-friendly) */
+    /* 9. Tracker Diagnostics (stay online whenever board is online, separate Tracker device) */
     snprintf(p, sizeof(p),
              "{\"name\":\"Bus BLE Verbunden\",\"unique_id\":\"bca_%s_ble_conn\",\"avty_t\":\"%s\","
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ 'OFF' if value_json.ble.status in ['unit_unreachable','unpaired'] else 'ON' }}\","
              "\"pl_on\":\"ON\",\"pl_off\":\"OFF\",\"dev_cla\":\"connectivity\",\"ic\":\"mdi:bluetooth-connect\",%s}",
-             van, s_topic_avail, s_topic_status, dev_short);
+             van, s_topic_avail, s_topic_status, dev_trk_short);
     pub_disc("binary_sensor", "ble_conn", p);
 
     snprintf(p, sizeof(p),
              "{\"name\":\"BLE Status\",\"unique_id\":\"bca_%s_ble_status\",\"avty_t\":\"%s\","
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.ble.status }}\","
              "\"ic\":\"mdi:bluetooth\",%s}",
-             van, s_topic_avail, s_topic_status, dev_short);
+             van, s_topic_avail, s_topic_status, dev_trk_short);
     pub_disc("sensor", "ble_status", p);
 
     snprintf(p, sizeof(p),
              "{\"name\":\"Funk-Transport\",\"unique_id\":\"bca_%s_transport\",\"avty_t\":\"%s\","
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.transport }}\","
              "\"ic\":\"mdi:antenna\",%s}",
-             van, s_topic_avail, s_topic_status, dev_short);
+             van, s_topic_avail, s_topic_status, dev_trk_short);
     pub_disc("sensor", "transport", p);
 
     snprintf(p, sizeof(p),
              "{\"name\":\"Tracker Batterie\",\"unique_id\":\"bca_%s_board_batt\",\"avty_t\":\"%s\","
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.board.batt_mv }}\","
              "\"unit_of_meas\":\"mV\",\"dev_cla\":\"voltage\",%s}",
-             van, s_topic_avail, s_topic_status, dev_short);
+             van, s_topic_avail, s_topic_status, dev_trk_short);
     pub_disc("sensor", "board_batt", p);
 
     snprintf(p, sizeof(p),
              "{\"name\":\"Tracker Batterie Stand\",\"unique_id\":\"bca_%s_board_batt_pct\",\"avty_t\":\"%s\","
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.board.batt_pct }}\","
              "\"unit_of_meas\":\"%%\",\"dev_cla\":\"battery\",%s}",
-             van, s_topic_avail, s_topic_status, dev_short);
+             van, s_topic_avail, s_topic_status, dev_trk_short);
     pub_disc("sensor", "board_batt_pct", p);
 
     snprintf(p, sizeof(p),
              "{\"name\":\"LTE-M Signal (CSQ)\",\"unique_id\":\"bca_%s_csq\",\"avty_t\":\"%s\","
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.board.rssi_csq }}\","
              "\"ic\":\"mdi:signal-cellular-3\",%s}",
-             van, s_topic_avail, s_topic_status, dev_short);
+             van, s_topic_avail, s_topic_status, dev_trk_short);
     pub_disc("sensor", "csq", p);
 
     snprintf(p, sizeof(p),
              "{\"name\":\"LTE-M Signal\",\"unique_id\":\"bca_%s_rssi_dbm\",\"avty_t\":\"%s\","
              "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.board.rssi_dbm }}\","
              "\"unit_of_meas\":\"dBm\",\"dev_cla\":\"signal_strength\",%s}",
-             van, s_topic_avail, s_topic_status, dev_short);
+             van, s_topic_avail, s_topic_status, dev_trk_short);
     pub_disc("sensor", "rssi_dbm", p);
 
-    /* 10. SHT4x Interior Temperature & Humidity (QWIIC I2C, native HomeKit sensors) */
+    /* 10. SHT4x Interior Temperature & Humidity (Tracker device -> inherits Tracker Battery % in HomeKit) */
     if (sht4x_is_present()) {
         snprintf(p, sizeof(p),
                  "{\"name\":\"Innentemperatur\",\"unique_id\":\"bca_%s_env_temp\",\"avty_t\":\"%s\","
                  "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.env.temp_c }}\","
                  "\"unit_of_meas\":\"°C\",\"dev_cla\":\"temperature\",\"stat_cla\":\"measurement\",%s}",
-                 van, s_topic_avail, s_topic_status, dev_short);
+                 van, s_topic_avail, s_topic_status, dev_trk_short);
         pub_disc("sensor", "env_temp", p);
 
         snprintf(p, sizeof(p),
                  "{\"name\":\"Innenluftfeuchte\",\"unique_id\":\"bca_%s_env_hum\",\"avty_t\":\"%s\","
                  "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.env.humidity_pct }}\","
                  "\"unit_of_meas\":\"%%\",\"dev_cla\":\"humidity\",\"stat_cla\":\"measurement\",%s}",
-                 van, s_topic_avail, s_topic_status, dev_short);
+                 van, s_topic_avail, s_topic_status, dev_trk_short);
         pub_disc("sensor", "env_hum", p);
     }
 
