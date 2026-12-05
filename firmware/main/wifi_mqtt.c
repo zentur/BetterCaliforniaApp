@@ -498,6 +498,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     (void)arg;
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         s_wifi_running = true;
+        esp_wifi_set_ps(WIFI_PS_MIN_MODEM); /* Required for clean 2.4 GHz WiFi+BLE coexistence & lower power */
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_STOP) {
         s_wifi_running = false;

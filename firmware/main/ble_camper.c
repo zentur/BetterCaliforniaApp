@@ -24,6 +24,7 @@
 #include "codec_chars.h"
 #include "control_consts.h"
 
+#include "esp_coexist.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -713,6 +714,7 @@ static void disconnect_clean(void) {
         s_hb_active = false;
         s_last_disconnect_ms = now_ms();
     }
+    esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
 }
 
 static void enforce_cooldown(void) {
@@ -736,6 +738,9 @@ static esp_err_t ensure_connected_and_read(bool need_arm) {
         return ESP_ERR_INVALID_STATE;
     }
 
+    /* Prioritize BLE over 2.4 GHz WiFi during connect/poll so weak home WiFi never starves T7 keep-alive */
+    esp_coex_preference_set(ESP_COEX_PREFER_BT);
+
     for (int attempt = 0; attempt < 2; attempt++) {
         enforce_cooldown();
 
@@ -745,15 +750,22 @@ static esp_err_t ensure_connected_and_read(bool need_arm) {
         }
 
         xEventGroupClearBits(s_ev, EV_CONNECTED | EV_CONNECT_FAIL | EV_DISCONNECTED);
-        int rc = ble_gap_connect(s_own_addr_type, &peer, 10000, NULL, gap_event_cb, NULL);
+        int rc = ble_gap_connect(s_own_addr_type, &peer, 15000, NULL, gap_event_cb, NULL);
         if (rc != 0) {
             ESP_LOGW(TAG, "ble_gap_connect failed rc=%d", rc);
+            esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
             return ESP_FAIL;
         }
 
         EventBits_t b = xEventGroupWaitBits(s_ev, EV_CONNECTED | EV_CONNECT_FAIL,
-                                            pdTRUE, pdFALSE, pdMS_TO_TICKS(11000));
+                                            pdTRUE, pdFALSE, pdMS_TO_TICKS(16000));
         if (!(b & EV_CONNECTED)) {
+            if (attempt == 0) {
+                ESP_LOGW(TAG, "BLE connect attempt 1 timed out — retrying once with BT coex priority...");
+                vTaskDelay(pdMS_TO_TICKS(1500));
+                continue;
+            }
+            esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
             if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
                 snprintf(s_snap.ble_status, sizeof(s_snap.ble_status), "unit_unreachable");
                 xSemaphoreGive(s_lock);

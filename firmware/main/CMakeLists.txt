@@ -12,6 +12,7 @@ idf_component_register(
         cali_protocol
         driver
         esp_adc
+        esp_coex
         esp_event
         esp_netif
         esp_wifi
