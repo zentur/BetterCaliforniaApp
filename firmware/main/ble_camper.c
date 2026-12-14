@@ -727,7 +727,7 @@ static void enforce_cooldown(void) {
 }
 
 /* Connect to bonded T7, re-encrypt, discover, handshake, subscribe, read key states */
-static esp_err_t ensure_connected_and_read(bool need_arm) {
+static esp_err_t ensure_connected_and_read(bool need_arm, bool quiet_retry) {
     if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE && s_hb_active) {
         s_last_activity_ms = now_ms();
         return ESP_OK;
@@ -741,12 +741,15 @@ static esp_err_t ensure_connected_and_read(bool need_arm) {
     /* Prioritize BLE over 2.4 GHz WiFi during connect/poll so weak home WiFi never starves T7 keep-alive */
     esp_coex_preference_set(ESP_COEX_PREFER_BT);
 
-    for (int attempt = 0; attempt < 2; attempt++) {
+    int max_attempts = quiet_retry ? 1 : 2;
+    for (int attempt = 0; attempt < max_attempts; attempt++) {
         enforce_cooldown();
 
-        if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
-            snprintf(s_snap.ble_status, sizeof(s_snap.ble_status), "connecting");
-            xSemaphoreGive(s_lock);
+        if (!quiet_retry) {
+            if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+                snprintf(s_snap.ble_status, sizeof(s_snap.ble_status), "connecting");
+                xSemaphoreGive(s_lock);
+            }
         }
 
         xEventGroupClearBits(s_ev, EV_CONNECTED | EV_CONNECT_FAIL | EV_DISCONNECTED);
@@ -760,17 +763,19 @@ static esp_err_t ensure_connected_and_read(bool need_arm) {
         EventBits_t b = xEventGroupWaitBits(s_ev, EV_CONNECTED | EV_CONNECT_FAIL,
                                             pdTRUE, pdFALSE, pdMS_TO_TICKS(16000));
         if (!(b & EV_CONNECTED)) {
-            if (attempt == 0) {
+            if (attempt + 1 < max_attempts) {
                 ESP_LOGW(TAG, "BLE connect attempt 1 timed out — retrying once with BT coex priority...");
                 vTaskDelay(pdMS_TO_TICKS(1500));
                 continue;
             }
             esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
-            if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
-                snprintf(s_snap.ble_status, sizeof(s_snap.ble_status), "unit_unreachable");
-                xSemaphoreGive(s_lock);
+            if (!quiet_retry) {
+                if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+                    snprintf(s_snap.ble_status, sizeof(s_snap.ble_status), "unit_unreachable");
+                    xSemaphoreGive(s_lock);
+                }
+                notify_update();
             }
-            notify_update();
             return ESP_ERR_TIMEOUT;
         }
 
@@ -779,7 +784,7 @@ static esp_err_t ensure_connected_and_read(bool need_arm) {
         rc = ble_gap_security_initiate(s_conn_handle);
         if (rc != 0) {
             disconnect_clean();
-            if (attempt == 0) {
+            if (attempt + 1 < max_attempts) {
                 ESP_LOGW(TAG, "Security initiate failed (rc=%d), retrying once after cooldown...", rc);
                 continue;
             }
@@ -790,7 +795,7 @@ static esp_err_t ensure_connected_and_read(bool need_arm) {
         if (!(b & EV_ENC_DONE) || s_enc_status != 0) {
             ESP_LOGW(TAG, "Re-encryption failed (status=%d, attempt=%d)", s_enc_status, attempt + 1);
             disconnect_clean();
-            if (attempt == 0) {
+            if (attempt + 1 < max_attempts) {
                 continue;
             }
             if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -969,7 +974,7 @@ static void execute_pending_command(void) {
         goto finish;
     }
 
-    if (ensure_connected_and_read(true) != ESP_OK) {
+    if (ensure_connected_and_read(true, false) != ESP_OK) {
         snprintf(reason, sizeof(reason), "unit_unreachable");
         goto finish;
     }
@@ -1078,10 +1083,16 @@ static void ble_worker_task(void *arg) {
         int poll_min = s_snap.poll_interval_min;
         bool due_periodic = (poll_min > 0 && s_snap.paired && now_ms() >= next_poll_ms);
         if (s_req_poll || due_periodic) {
+            bool manual_poll = s_req_poll;
             s_req_poll = false;
+            esp_err_t poll_err = ESP_OK;
             if (s_snap.paired) {
-                ESP_LOGI(TAG, "Running BLE status poll (keep-alive=%d min)...", poll_min);
-                if (ensure_connected_and_read(false) == ESP_OK) {
+                bool was_unreachable = (strcmp(s_snap.ble_status, "unit_unreachable") == 0);
+                bool quiet_retry = (!manual_poll && was_unreachable);
+                ESP_LOGI(TAG, "Running BLE status poll (keep-alive=%d min, quiet_retry=%d)...",
+                         poll_min, quiet_retry ? 1 : 0);
+                poll_err = ensure_connected_and_read(false, quiet_retry);
+                if (poll_err == ESP_OK) {
                     /* Short poll disconnects right away if no command came in */
                     if (!s_cmd.pending) {
                         disconnect_clean();
@@ -1089,7 +1100,13 @@ static void ble_worker_task(void *arg) {
                 }
             }
             if (poll_min > 0) {
-                next_poll_ms = now_ms() + ((int64_t)poll_min * 60000LL);
+                /* Fast 3-min recovery probe when T7 was unreachable/busy (0 extra MQTT bytes)
+                 * so we catch the CU right after parking before its deep-sleep timer expires. */
+                int next_min = poll_min;
+                if (poll_err != ESP_OK && next_min > 3) {
+                    next_min = 3;
+                }
+                next_poll_ms = now_ms() + ((int64_t)next_min * 60000LL);
             }
         }
 
